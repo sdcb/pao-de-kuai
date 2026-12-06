@@ -4,11 +4,7 @@
  * Exact endgame search for the strong strategy.
  *
  * Given every hand (perfect information -- the strategy calls this once per sampled
- * deal of the unknown cards), it plays the rest of the round out with minimax: the
- * human seat maximises its own points, both AI seats minimise them.  That matches the
- * strong strategy's team play, where the two AIs play together against the human; when
- * the strong strategy plays the human seat (autoplay) it is the "both AIs are against
- * me" view, which is the cautious one.
+ * deal of the unknown cards), it plays the rest of the round out exactly.
  *
  * Points are scored exactly like the round: the winner takes every loser's remaining
  * cards, a loser's single last card is free, a loser who never played pays 32, and a
@@ -35,15 +31,30 @@ typedef struct EndgamePosition {
     int passCount;                   /* passes since `last` */
 } EndgamePosition;
 
+typedef struct EndgameFairResult {
+    int scores[3]; /* exact zero-sum round points for seats 0, 1, 2 */
+    int winner;    /* winning seat (0, 1, or 2) */
+} EndgameFairResult;
+
 /* The seat after `seat` in turn order (counterclockwise, as in the game). */
 int Endgame_NextSeat(int seat);
 
 /*
- * Writes the minimax value of the points `humanSeat` collects from this position on
- * (bombs already scored are not included).  Returns false, leaving *out untouched,
+ * Paranoid / minimax value of the points `maxSeat` collects from this position on
+ * (`maxSeat` maximises its own points, both other seats minimise them; bombs already
+ * scored are not included).  Returns false, leaving *out untouched, when the search
+ * needs more than `nodeBudget` nodes.
+ */
+bool Endgame_Solve(const EndgamePosition *position, int maxSeat, int nodeBudget, int *out);
+
+/*
+ * Fair 3-player Max^n exact search: every seat independently maximises its own round
+ * points (tie-broken by winning over a 0-point loss, then by balanced opponent scores).
+ * Strictly seat-symmetric with no collusion.  Returns false, leaving *out untouched,
  * when the search needs more than `nodeBudget` nodes.
  */
-bool Endgame_Solve(const EndgamePosition *position, int humanSeat, int nodeBudget, int *out);
+bool Endgame_SolveFair(const EndgamePosition *position, int nodeBudget,
+                       EndgameFairResult *out);
 
 /*
  * Every distinct legal play for the seat to move, as rank-count selections; exposed for

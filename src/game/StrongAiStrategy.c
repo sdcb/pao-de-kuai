@@ -73,6 +73,7 @@ StrongAiConfig StrongAiConfig_V22(void)
     config.followRolloutRemainder = 8;
     config.rolloutPolicy = 0;
     config.endgameSolver = false;
+    config.solverMode = 0;
     config.solverMaxCards = 18;
     config.solverSamples = 12;
     config.solverNodes = 20000;
@@ -83,20 +84,29 @@ StrongAiConfig StrongAiConfig_V22(void)
 }
 
 /*
- * StrongAI 2.3: 2.2 with three times the rollout samples and the exact endgame search
- * once the three hands hold at most 22 cards.  Against two candidates the frozen 2.2 in
- * the human seat went from -310 to -3803 points over 6000 rounds on seeds not used for
- * tuning; the slowest decisions stay under 0.9 s (P99 about 110 ms).
+ * StrongAI 2.4 (in progress): fair, strictly seat-symmetric strong play without 2v1 AI
+ * collusion.  Uses the fair 3-player endgame solver and structural fixes guided by
+ * real-player round traces.
  */
 StrongAiConfig StrongAiConfig_Default(void)
 {
     StrongAiConfig config = StrongAiConfig_V22();
 
+    config.teamPlay = false;
+    config.teamWinScore = -2300;
     config.leadSamples = 27;
     config.otherSamples = 15;
     config.endgameSolver = true;
+    config.solverMode = 1;
     config.solverMaxCards = 22;
     config.solverScale = 600;
+    config.fullLeadPlan = true;
+    config.softLeadPlanner = true;
+    config.rolloutBombScore = true;
+    config.constrainedSample = true;
+    config.followAllRollout = true;
+    config.earlyLeadRollout = true;
+    config.tacticalUpgrades = true;
     return config;
 }
 
@@ -688,125 +698,306 @@ static bool CachedHasAnyFollowMove(const Cards *hand, const HandPattern *previou
 
 /* ---- lead planning ----------------------------------------------------- */
 
+/* Base-5 packing of rank counts 3..2 (5^13 < 2^31): suits never affect lead count. */
+static uint64_t PackRankCountsKey(const uint8_t counts[RANK_TWO + 1])
+{
+    uint64_t key = 0;
+
+    for (int rank = RANK_THREE; rank <= RANK_TWO; ++rank) {
+        key = key * 5ull + (uint64_t)counts[rank];
+    }
+    return key;
+}
+
+typedef struct LeadPlanSearch {
+    int singleTripleCount;
+    int planeKickerCap;
+    uint16_t forbidMask;       /* ranks where a single triple left a 4th card behind */
+    uint16_t normalSingleMask; /* subset of forbidMask that are non-short single triples */
+    int minK;
+    int maxK;
+    int best;
+} LeadPlanSearch;
+
+static bool KickersValidForLeadPlan(const LeadPlanSearch *ctx, int usedK,
+                                    uint16_t usedForbidMask)
+{
+    if (usedForbidMask == 0) {
+        return true;
+    }
+    if (ctx->singleTripleCount == 1 && ctx->planeKickerCap == 0) {
+        return false;
+    }
+    if ((ctx->normalSingleMask & usedForbidMask) != 0 && usedK < 3) {
+        return false;
+    }
+    return true;
+}
+
+static void SearchKickerFreeLeads(LeadPlanSearch *ctx, uint8_t rem[RANK_TWO + 1],
+                                  int remTotal, int startRank, int minAction,
+                                  int leads, int usedK, uint16_t usedForbidMask)
+{
+    int r = startRank;
+    int freeCap;
+
+    if (leads >= ctx->best) {
+        return;
+    }
+    if (usedK + remTotal < ctx->minK) {
+        return;
+    }
+    freeCap = ctx->maxK - usedK;
+    if (remTotal > freeCap && leads + 1 >= ctx->best) {
+        return;
+    }
+
+    while (r <= RANK_TWO && rem[r] == 0) {
+        ++r;
+        minAction = 0;
+    }
+    if (r > RANK_TWO) {
+        if (usedK >= ctx->minK && KickersValidForLeadPlan(ctx, usedK, usedForbidMask)) {
+            ctx->best = leads;
+        }
+        return;
+    }
+
+    /* Fast path: absorb all remaining cards as kickers (0 extra leads). */
+    if (remTotal <= freeCap && usedK + remTotal >= ctx->minK) {
+        uint16_t allForbid = usedForbidMask;
+
+        for (int rr = r; rr <= RANK_TWO; ++rr) {
+            if (rem[rr] > 0 && (ctx->forbidMask & (uint16_t)(1u << rr)) != 0) {
+                allForbid |= (uint16_t)(1u << rr);
+            }
+        }
+        if (KickersValidForLeadPlan(ctx, usedK + remTotal, allForbid)) {
+            ctx->best = leads;
+            return;
+        }
+    }
+
+    /* Action 0: Straight starting at r (longest first). */
+    if (minAction <= 0 && r <= RANK_ACE - 4) {
+        int maxEnd = r;
+
+        while (maxEnd + 1 <= RANK_ACE && rem[maxEnd + 1] >= 1) {
+            ++maxEnd;
+        }
+        for (int end = maxEnd; end >= r + 4; --end) {
+            const int len = end - r + 1;
+
+            for (int k = r; k <= end; ++k) {
+                rem[k]--;
+            }
+            SearchKickerFreeLeads(ctx, rem, remTotal - len, r, 0, leads + 1, usedK,
+                                  usedForbidMask);
+            for (int k = r; k <= end; ++k) {
+                rem[k]++;
+            }
+            if (leads + 1 >= ctx->best) {
+                break;
+            }
+        }
+    }
+
+    /* Action 1: Consecutive pairs starting at r (longest first). */
+    if (minAction <= 1 && r <= RANK_ACE - 1 && rem[r] >= 2 && rem[r + 1] >= 2) {
+        int maxEnd = r + 1;
+
+        while (maxEnd + 1 <= RANK_ACE && rem[maxEnd + 1] >= 2) {
+            ++maxEnd;
+        }
+        for (int end = maxEnd; end >= r + 1; --end) {
+            const int len = (end - r + 1) * 2;
+
+            for (int k = r; k <= end; ++k) {
+                rem[k] = (uint8_t)(rem[k] - 2);
+            }
+            SearchKickerFreeLeads(ctx, rem, remTotal - len, r, 1, leads + 1, usedK,
+                                  usedForbidMask);
+            for (int k = r; k <= end; ++k) {
+                rem[k] = (uint8_t)(rem[k] + 2);
+            }
+            if (leads + 1 >= ctx->best) {
+                break;
+            }
+        }
+    }
+
+    /* Action 2: Pair at r. */
+    if (minAction <= 2 && rem[r] >= 2 && leads + 1 < ctx->best) {
+        rem[r] = (uint8_t)(rem[r] - 2);
+        SearchKickerFreeLeads(ctx, rem, remTotal - 2, r, 2, leads + 1, usedK,
+                              usedForbidMask);
+        rem[r] = (uint8_t)(rem[r] + 2);
+    }
+
+    /* Action 3: Single at r. */
+    if (minAction <= 3 && leads + 1 < ctx->best) {
+        rem[r]--;
+        SearchKickerFreeLeads(ctx, rem, remTotal - 1, r, 3, leads + 1, usedK,
+                              usedForbidMask);
+        rem[r]++;
+    }
+
+    /* Action 4: Absorb all remaining cards of rank r as kickers and advance past r. */
+    if (rem[r] <= freeCap) {
+        const uint8_t count = rem[r];
+        const bool isForbidden = (ctx->forbidMask & (uint16_t)(1u << r)) != 0;
+
+        if (!isForbidden || !(ctx->singleTripleCount == 1 && ctx->planeKickerCap == 0)) {
+            const uint16_t nextForbid = isForbidden
+                ? (uint16_t)(usedForbidMask | (uint16_t)(1u << r))
+                : usedForbidMask;
+
+            rem[r] = 0;
+            SearchKickerFreeLeads(ctx, rem, remTotal - count, r + 1, 0, leads,
+                                  usedK + count, nextForbid);
+            rem[r] = count;
+        }
+    }
+}
+
+static void SearchTripleStructures(LeadPlanSearch *ctx, uint8_t counts[RANK_TWO + 1],
+                                   int remTotal, int startRank, int leads,
+                                   bool usedShortFinal)
+{
+    int r = startRank;
+
+    if (leads >= ctx->best) {
+        return;
+    }
+    while (r <= RANK_ACE && counts[r] < 3) {
+        ++r;
+    }
+    if (r > RANK_ACE) {
+        SearchKickerFreeLeads(ctx, counts, remTotal, RANK_THREE, 0, leads, 0, 0);
+        return;
+    }
+
+    /* Option 1: Bomb at r (if 4 cards and r <= K). */
+    if (counts[r] == 4 && r <= RANK_KING) {
+        counts[r] = 0;
+        SearchTripleStructures(ctx, counts, remTotal - 4, r + 1, leads + 1, usedShortFinal);
+        counts[r] = 4;
+    }
+
+    /* Option 2: Plane starting at r (g >= 2 consecutive triples, longest first). */
+    if (r + 1 <= RANK_ACE && counts[r + 1] >= 3) {
+        int maxEnd = r + 1;
+
+        while (maxEnd + 1 <= RANK_ACE && counts[maxEnd + 1] >= 3) {
+            ++maxEnd;
+        }
+        for (int end = maxEnd; end >= r + 1; --end) {
+            const int g = end - r + 1;
+
+            for (int k = r; k <= end; ++k) {
+                counts[k] = (uint8_t)(counts[k] - 3);
+            }
+            ctx->planeKickerCap += g * 2;
+            ctx->maxK += g * 2;
+
+            /* Normal plane: g..2g kickers. */
+            ctx->minK += g;
+            SearchTripleStructures(ctx, counts, remTotal - g * 3, end + 1, leads + 1,
+                                   usedShortFinal);
+            ctx->minK -= g;
+
+            /* Short-final plane (at most one per partition): 0..2g kickers. */
+            if (!usedShortFinal) {
+                SearchTripleStructures(ctx, counts, remTotal - g * 3, end + 1, leads + 1,
+                                       true);
+            }
+
+            ctx->maxK -= g * 2;
+            ctx->planeKickerCap -= g * 2;
+            for (int k = r; k <= end; ++k) {
+                counts[k] = (uint8_t)(counts[k] + 3);
+            }
+        }
+    }
+
+    /* Option 3: Single triple at r. */
+    {
+        const bool hadFour = counts[r] == 4;
+        const uint16_t prevForbid = ctx->forbidMask;
+        const uint16_t prevNormal = ctx->normalSingleMask;
+
+        counts[r] = (uint8_t)(counts[r] - 3);
+        ctx->singleTripleCount++;
+        ctx->maxK += 2;
+        if (hadFour) {
+            ctx->forbidMask |= (uint16_t)(1u << r);
+        }
+
+        /* Normal triple with two kickers. */
+        ctx->minK += 2;
+        if (hadFour) {
+            ctx->normalSingleMask |= (uint16_t)(1u << r);
+        }
+        SearchTripleStructures(ctx, counts, remTotal - 3, r + 1, leads + 1, usedShortFinal);
+        ctx->normalSingleMask = prevNormal;
+        ctx->minK -= 2;
+
+        /* Short-final triple (0..2 kickers, at most one per partition). */
+        if (!usedShortFinal) {
+            SearchTripleStructures(ctx, counts, remTotal - 3, r + 1, leads + 1, true);
+        }
+
+        ctx->forbidMask = prevForbid;
+        ctx->maxK -= 2;
+        ctx->singleTripleCount--;
+        counts[r] = (uint8_t)(counts[r] + 3);
+    }
+
+    /* Option 4: Do not use r as a bomb/triple/plane body. */
+    SearchTripleStructures(ctx, counts, remTotal, r + 1, leads, usedShortFinal);
+}
+
 /*
- * Minimum number of leads that empty `cards`, by set-cover DP over the subsets of the
- * hand.  Split out of MinimumLeadCount so both allocations have one release point.
- * Returns false when the scratch buffers cannot be allocated.
+ * Exact minimum number of leads that empty `cards`, by rank-count branch-and-bound.
+ * Fast enough to cover full 16-card hands in microseconds with zero heap allocation.
  */
 static bool ComputeMinimumLeadCount(const Cards *cards, int *out)
 {
-    const int n = cards->count;
-    const int fullMask = (1 << n) - 1;
-    const int inf = 99;
-    AiMaskList legalMasks;
-    int *dp = NULL;
-    int *byLowest = NULL;
-    int bucketStart[CARDS_MAX + 2];
-    int bucketFill[CARDS_MAX + 1];
-    int result = 8;
-    bool ok = false;
+    uint8_t counts[RANK_TWO + 1];
+    HandPattern whole;
+    LeadPlanSearch ctx;
+    int upperBound = 0;
 
-    AiMaskList_Init(&legalMasks);
-    dp = (int *)malloc(sizeof(int) * (size_t)(fullMask + 1));
-    if (dp == NULL) {
-        goto cleanup;
+    memset(counts, 0, sizeof(counts));
+    for (int i = 0; i < cards->count; ++i) {
+        counts[cards->items[i].rank]++;
+    }
+    if (cards->count == 0) {
+        *out = 0;
+        return true;
+    }
+    if (IdentifyPatternCounts(counts, cards->count, true, &whole)) {
+        *out = 1;
+        return true;
     }
 
-    /*
-     * Every subset that is a legal lead, in ascending mask order.  IdentifyPatternOnly is
-     * ValidateLead's test without building the reason text for the many invalid subsets.
-     */
-    for (int mask = 1; mask <= fullMask; ++mask) {
-        Cards play;
-        HandPattern pattern;
-
-        Cards_Clear(&play);
-        for (int i = 0; i < n; ++i) {
-            if ((mask & (1 << i)) != 0) {
-                Cards_Push(&play, cards->items[i]);
-            }
-        }
-        if (IdentifyPatternOnly(&play, n, true, &pattern, NULL)) {
-            if (!AiMaskList_Push(&legalMasks, (uint64_t)mask)) {
-                goto cleanup;
-            }
+    for (int rank = RANK_THREE; rank <= RANK_TWO; ++rank) {
+        if (counts[rank] > 0) {
+            upperBound += (counts[rank] == 3) ? 2 : 1;
         }
     }
 
-    /*
-     * A lead that removes the lowest remaining card and fits inside `remaining` has that
-     * card as its own lowest card, so the DP step only has to scan the leads bucketed
-     * under it rather than the whole list.  The minimum over the bucket is the minimum
-     * the full scan found, since every skipped lead failed the `first` test anyway.
-     */
-    byLowest = (int *)malloc(sizeof(int) * (size_t)(legalMasks.count > 0 ? legalMasks.count : 1));
-    if (byLowest == NULL) {
-        goto cleanup;
-    }
-    memset(bucketStart, 0, sizeof(bucketStart));
-    for (int i = 0; i < legalMasks.count; ++i) {
-        const int legal = (int)legalMasks.items[i];
-        int low = 0;
-
-        while ((legal & (1 << low)) == 0) {
-            ++low;
-        }
-        bucketStart[low + 1]++;
-    }
-    for (int i = 0; i < n; ++i) {
-        bucketStart[i + 1] += bucketStart[i];
-        bucketFill[i] = bucketStart[i];
-    }
-    for (int i = 0; i < legalMasks.count; ++i) {
-        const int legal = (int)legalMasks.items[i];
-        int low = 0;
-
-        while ((legal & (1 << low)) == 0) {
-            ++low;
-        }
-        byLowest[bucketFill[low]++] = legal;
-    }
-
-    for (int i = 0; i <= fullMask; ++i) {
-        dp[i] = inf;
-    }
-    dp[0] = 0;
-    for (int remaining = 1; remaining <= fullMask; ++remaining) {
-        int first = 0;
-        int best = inf;
-
-        while ((remaining & (1 << first)) == 0) {
-            ++first;
-        }
-        for (int i = bucketStart[first]; i < bucketStart[first + 1]; ++i) {
-            const int legal = byLowest[i];
-
-            if ((legal & remaining) == legal) {
-                const int candidate = 1 + dp[remaining ^ legal];
-
-                if (candidate < best) {
-                    best = candidate;
-                }
-            }
-        }
-        dp[remaining] = best;
-    }
-
-    result = dp[fullMask];
-    ok = true;
-cleanup:
-    free(byLowest);
-    free(dp);
-    AiMaskList_Free(&legalMasks);
-    if (ok) {
-        *out = result;
-    }
-    return ok;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.best = upperBound;
+    SearchTripleStructures(&ctx, counts, cards->count, RANK_THREE, 0, false);
+    *out = ctx.best;
+    return true;
 }
 
 static int MinimumLeadCount(const Cards *cards)
 {
     const int n = cards->count;
+    uint8_t counts[RANK_TWO + 1];
     uint64_t cacheKey;
     int result;
 
@@ -817,18 +1008,25 @@ static int MinimumLeadCount(const Cards *cards)
         return 8;
     }
 
-    cacheKey = CardSetMask(cards);
+    memset(counts, 0, sizeof(counts));
+    for (int i = 0; i < n; ++i) {
+        counts[cards->items[i].rank]++;
+    }
+    cacheKey = PackRankCountsKey(counts);
     if (LeadCountCache_Lookup(cacheKey, &result)) {
         return result;
     }
 
     if (!ComputeMinimumLeadCount(cards, &result)) {
-        /* Allocation failure only; the search falls back to the same pessimistic count
-         * the oversized-hand case uses and does not cache it. */
         return 8;
     }
     LeadCountCache_Store(cacheKey, result);
     return result;
+}
+
+int StrongAi_MinimumLeadCount(const Cards *cards)
+{
+    return MinimumLeadCount(cards);
 }
 
 static int LeadCountPlanBonus(const Cards *remainder)
@@ -1031,6 +1229,109 @@ static bool IsConsistentWithPassHistory(const Cards *hand, int playerIndex,
     return true;
 }
 
+static int LowestSinglePassRank(int playerIndex, const AiContext *context)
+{
+    int lowest = 99;
+    const PassHistory *history;
+    const OptionalPassObservation *latest;
+
+    if (playerIndex < 0 || playerIndex >= PDK_AI_SEATS) {
+        return lowest;
+    }
+    history = &context->passHistory[playerIndex];
+    for (int h = 0; h < history->count; ++h) {
+        if (history->items[h].pattern.type == PATTERN_SINGLE) {
+            const int rv = RankValue(history->items[h].pattern.mainRank);
+
+            if (rv < lowest) {
+                lowest = rv;
+            }
+        }
+    }
+    latest = &context->passObservations[playerIndex];
+    if (latest->has && latest->value.pattern.type == PATTERN_SINGLE) {
+        const int rv = RankValue(latest->value.pattern.mainRank);
+
+        if (rv < lowest) {
+            lowest = rv;
+        }
+    }
+    return lowest;
+}
+
+typedef struct ConstrainedUnknownSplit {
+    Cards forcedNext;
+    Cards forcedOther;
+    Cards freeCards;
+    int needNext;
+    int needOther;
+    bool valid;
+} ConstrainedUnknownSplit;
+
+/*
+ * Pre-assigns unknown cards whose owner is forced by single-pass history (a seat that
+ * passed on a single R cannot hold any card > R, so those cards must belong to the other
+ * opponent).  Preserves uniform conditional sampling over valid deals without rejection
+ * collapse.
+ */
+static void BuildConstrainedSplit(const Cards *unknown, int nextIndex, int otherIndex,
+                                  int nextCards, int otherCards,
+                                  const AiContext *context,
+                                  ConstrainedUnknownSplit *split)
+{
+    const int passNext = LowestSinglePassRank(nextIndex, context);
+    const int passOther = LowestSinglePassRank(otherIndex, context);
+
+    Cards_Clear(&split->forcedNext);
+    Cards_Clear(&split->forcedOther);
+    Cards_Clear(&split->freeCards);
+    split->valid = false;
+
+    for (int i = 0; i < unknown->count; ++i) {
+        const Card card = unknown->items[i];
+        const int rv = RankValue(card.rank);
+        const bool banNext = rv > passNext;
+        const bool banOther = rv > passOther;
+
+        if (banNext && banOther) {
+            return;
+        }
+        if (banNext) {
+            Cards_Push(&split->forcedOther, card);
+        } else if (banOther) {
+            Cards_Push(&split->forcedNext, card);
+        } else {
+            Cards_Push(&split->freeCards, card);
+        }
+    }
+
+    if (split->forcedNext.count > nextCards || split->forcedOther.count > otherCards) {
+        return;
+    }
+    split->needNext = nextCards - split->forcedNext.count;
+    split->needOther = otherCards - split->forcedOther.count;
+    if (split->needNext + split->needOther != split->freeCards.count) {
+        return;
+    }
+    split->valid = true;
+}
+
+static void DealFromSplit(const ConstrainedUnknownSplit *split, uint32_t seed,
+                          Cards *nextHand, Cards *otherHand)
+{
+    Cards shuffled = split->freeCards;
+
+    ShuffleSample(&shuffled, seed);
+    *nextHand = split->forcedNext;
+    *otherHand = split->forcedOther;
+    for (int i = 0; i < split->needNext; ++i) {
+        Cards_Push(nextHand, shuffled.items[i]);
+    }
+    for (int i = 0; i < split->needOther; ++i) {
+        Cards_Push(otherHand, shuffled.items[split->needNext + i]);
+    }
+}
+
 /*
  * The body shared by SampledControlBonus and CachedUnknownSampledControlBonus.  The C++
  * file kept two copies that differed only in where `unknown` came from; the caller now
@@ -1042,35 +1343,50 @@ static int SampleControlBonus(const AiCandidate *candidate, const AiContext *con
     const int sampleCount = context->currentPlayerIndex == context->roundLeaderIndex ? 7 : 5;
     const int nextCards = context->remainingCards[nextIndex];
     const int otherCards = context->remainingCards[otherIndex];
+    const bool useConstrained = Cfg(context)->constrainedSample;
+    ConstrainedUnknownSplit split;
     int score = 0;
+    int validCount = 0;
     uint32_t seed;
 
     if (unknown->count != nextCards + otherCards) {
         return 0;
     }
+    if (useConstrained) {
+        BuildConstrainedSplit(unknown, nextIndex, otherIndex, nextCards, otherCards,
+                              context, &split);
+    } else {
+        split.valid = false;
+    }
 
     seed = CandidateSeed(candidate, context);
     for (int sample = 0; sample < sampleCount; ++sample) {
-        Cards shuffled = *unknown;
         Cards nextHand;
         Cards otherHand;
         bool nextCanBeat;
         bool otherCanBeat;
 
-        ShuffleSample(&shuffled, MixSeed(seed, (uint32_t)(sample + 1)));
-        Cards_Clear(&nextHand);
-        Cards_Clear(&otherHand);
-        for (int i = 0; i < nextCards; ++i) {
-            Cards_Push(&nextHand, shuffled.items[i]);
-        }
-        for (int i = 0; i < otherCards; ++i) {
-            Cards_Push(&otherHand, shuffled.items[nextCards + i]);
+        if (split.valid) {
+            DealFromSplit(&split, MixSeed(seed, (uint32_t)(sample + 1)), &nextHand, &otherHand);
+        } else {
+            Cards shuffled = *unknown;
+
+            ShuffleSample(&shuffled, MixSeed(seed, (uint32_t)(sample + 1)));
+            Cards_Clear(&nextHand);
+            Cards_Clear(&otherHand);
+            for (int i = 0; i < nextCards; ++i) {
+                Cards_Push(&nextHand, shuffled.items[i]);
+            }
+            for (int i = 0; i < otherCards; ++i) {
+                Cards_Push(&otherHand, shuffled.items[nextCards + i]);
+            }
         }
 
         if (!IsConsistentWithPassHistory(&nextHand, nextIndex, context) ||
             !IsConsistentWithPassHistory(&otherHand, otherIndex, context)) {
             continue;
         }
+        validCount++;
 
         nextCanBeat = CachedHasAnyFollowMove(&nextHand, &candidate->pattern, nextCards);
         otherCanBeat = CachedHasAnyFollowMove(&otherHand, &candidate->pattern, otherCards);
@@ -1090,6 +1406,9 @@ static int SampleControlBonus(const AiCandidate *candidate, const AiContext *con
                 }
             }
         }
+    }
+    if (useConstrained) {
+        return validCount > 0 ? score / validCount : 0;
     }
     return score / sampleCount;
 }
@@ -1182,6 +1501,8 @@ typedef struct RolloutState {
     OptionalPassObservation passObservations[PDK_AI_SEATS];
     PassHistory passHistory[PDK_AI_SEATS];
     int passCount;
+    int bombPoints[3];
+    bool played[3];
     const StrongAiConfig *config;
 } RolloutState;
 
@@ -1280,7 +1601,8 @@ static AiMoveChoice ChooseRolloutMove(const Cards *hand, const AiContext *contex
     for (int i = 0; i < planLimit; ++i) {
         AiCandidate *candidate = &candidates.items[i];
 
-        if (!context->leading || candidate->remainder.count <= 12) {
+        if (!context->leading || Cfg(context)->fullLeadPlan ||
+            candidate->remainder.count <= 12) {
             const int planBonus = LeadCountPlanBonus(&candidate->remainder);
             const int leadPlanWeight =
                 context->currentPlayerIndex == context->roundLeaderIndex ? 3 : 5;
@@ -1346,6 +1668,12 @@ static int RolloutWinner(RolloutState *state, int strongIndex)
             RecordRolloutPass(state, state->currentIndex, &state->lastPattern);
             state->passCount++;
             if (state->passCount >= 2) {
+                if (state->config->rolloutBombScore &&
+                    state->lastPattern.type == PATTERN_BOMB) {
+                    for (int s = 0; s < 3; ++s) {
+                        state->bombPoints[s] += (s == state->lastMoveIndex) ? 20 : -10;
+                    }
+                }
                 state->currentIndex = state->lastMoveIndex;
                 state->hasLastPattern = false;
                 state->trickLeaderIndex = state->currentIndex;
@@ -1367,12 +1695,19 @@ static int RolloutWinner(RolloutState *state, int strongIndex)
             state->trickLeaderIndex = state->currentIndex;
         }
         RemoveRolloutCards(hand, &choice.cards);
+        state->played[state->currentIndex] = true;
         Cards_Append(&state->playedCards, &choice.cards);
         state->lastPattern = validation.pattern;
         state->hasLastPattern = true;
         state->lastMoveIndex = state->currentIndex;
         state->passCount = 0;
         if (hand->count == 0) {
+            if (state->config->rolloutBombScore &&
+                validation.pattern.type == PATTERN_BOMB) {
+                for (int s = 0; s < 3; ++s) {
+                    state->bombPoints[s] += (s == state->currentIndex) ? 20 : -10;
+                }
+            }
             return state->currentIndex;
         }
         state->currentIndex = NextIndex(state->currentIndex);
@@ -1424,25 +1759,31 @@ typedef struct RolloutScoreContext {
  * and a loser who never played (still 16 cards) pays 32. */
 static int SeatPoints(const RolloutState *state, int seat, int winner)
 {
+    int points = state->config->rolloutBombScore ? state->bombPoints[seat] : 0;
+
     if (winner < 0) {
-        return 0;
+        return points;
     }
     if (winner == seat) {
-        int points = 0;
-
         for (int i = 0; i < PDK_AI_SEATS; ++i) {
             const int left = state->hands[i].count;
+            const bool isSpring = state->config->rolloutBombScore
+                ? !state->played[i]
+                : (left >= 16);
 
             if (i != seat) {
-                points += left >= 16 ? 32 : (left == 1 ? 0 : left);
+                points += isSpring ? 32 : (left == 1 ? 0 : left);
             }
         }
         return points;
     }
     {
         const int left = state->hands[seat].count;
+        const bool isSpring = state->config->rolloutBombScore
+            ? !state->played[seat]
+            : (left >= 16);
 
-        return left >= 16 ? -32 : (left == 1 ? 0 : -left);
+        return points + (isSpring ? -32 : (left == 1 ? 0 : -left));
     }
 }
 
@@ -1473,17 +1814,18 @@ static bool SolverEligible(const StrongAiConfig *config, const AiCandidate *cand
 }
 
 /*
- * Scores a dealt rollout start by solving it exactly instead of playing it out.  The
- * solver returns the human seat's points under best play by everyone; the AI seats play
- * as a team, so an AI's score is minus that, the human seat's (autoplay) plus that.
- * False when the deal is too big for the node budget; the caller then rolls out.
+ * Scores a dealt rollout start by solving it exactly instead of playing it out.
+ * In fair modes (solverMode 1/2/3), no seat identity is used: every seat maximises its
+ * own round points (either via 3-player Max^n or conservative Paranoid search), and the
+ * score uses the same unit scale as RolloutOutcomeScore when Max^n returns a winner,
+ * or point-weighted scale for Paranoid.
+ * Returns false when the deal exceeds nodeBudget so the caller falls back to a rollout.
  */
-static bool SolverOutcomeScore(const RolloutState *state, int self, int *score)
+static bool SolverOutcomeScore(const RolloutState *state, const AiContext *context,
+                               int self, int *score)
 {
     const StrongAiConfig *config = state->config;
-    const int human = PlayerIndex(PLAYER_HUMAN);
     EndgamePosition position;
-    int value;
 
     memset(&position, 0, sizeof(position));
     for (int seat = 0; seat < 3; ++seat) {
@@ -1498,11 +1840,54 @@ static bool SolverOutcomeScore(const RolloutState *state, int self, int *score)
     position.hasLast = state->hasLastPattern;
     position.last = state->lastPattern;
     position.passCount = state->passCount;
-    if (!Endgame_Solve(&position, human, config->solverNodes, &value)) {
-        return false;
+
+    if (config->solverMode == 2 || config->solverMode == 3) {
+        int totalCards = 0;
+
+        for (int seat = 0; seat < 3; ++seat) {
+            totalCards += state->hands[seat].count;
+        }
+        if (config->solverMode == 2 || totalCards <= 15) {
+            EndgameFairResult fair;
+            const int budget = config->solverMode == 3
+                ? (config->solverNodes / 2)
+                : config->solverNodes;
+
+            if (Endgame_SolveFair(&position, budget, &fair)) {
+                const int winBonus = fair.winner == self
+                    ? (self == context->roundLeaderIndex ? 3800 : 2600)
+                    : -2300;
+                *score = winBonus + fair.scores[self] * config->solverScale;
+                return true;
+            }
+            if (config->solverMode == 2) {
+                return false;
+            }
+        }
+        /* solverMode == 3 falls back to faster alpha-beta Paranoid search. */
     }
-    *score = (self == human ? value : -value) * config->solverScale;
-    return true;
+
+    if (config->solverMode == 1 || config->solverMode == 3 || !config->teamPlay) {
+        int value = 0;
+
+        if (!Endgame_Solve(&position, self, config->solverNodes, &value)) {
+            return false;
+        }
+        *score = value * config->solverScale;
+        return true;
+    }
+
+    /* Legacy 2v1 mode (only when teamPlay is explicitly enabled). */
+    {
+        const int human = PlayerIndex(PLAYER_HUMAN);
+        int value = 0;
+
+        if (!Endgame_Solve(&position, human, config->solverNodes, &value)) {
+            return false;
+        }
+        *score = (self == human ? value : -value) * config->solverScale;
+        return true;
+    }
 }
 
 static int ScoreRolloutDistribution(const AiCandidate *candidate,
@@ -1517,6 +1902,9 @@ static int ScoreRolloutDistribution(const AiCandidate *candidate,
     state.hands[self] = candidate->remainder;
     state.hands[next] = *nextHand;
     state.hands[other] = *otherHand;
+    state.played[self] = true;
+    state.played[next] = nextHand->count < 16;
+    state.played[other] = otherHand->count < 16;
     state.currentIndex = next;
     state.lastMoveIndex = self;
     state.trickLeaderIndex = self;
@@ -1680,6 +2068,7 @@ typedef struct FastSampleContext {
     const AiCandidate *candidate;
     const AiContext *context;
     const Cards *unknown;
+    ConstrainedUnknownSplit split;
     const int *validAttemptIndices;
     int validCount;
     int nextCards;
@@ -1689,39 +2078,52 @@ typedef struct FastSampleContext {
     int next;
     int other;
     int *sampleScores;
-    unsigned char *sampleValid;
     bool solve; /* score each deal with the exact endgame search */
 } FastSampleContext;
 
-/* The C++ `runSample` lambda.  Each task index is unique, so the two array writes below
- * never touch the same element as another worker. */
-static void RunFastSample(const FastSampleContext *sampleContext, int sample)
+static void DealFastSampleHands(const FastSampleContext *sampleContext, int attempt,
+                                Cards *nextHand, Cards *otherHand)
 {
-    Cards shuffled = *sampleContext->unknown;
+    const uint32_t dealSeed = MixSeed(sampleContext->seed, (uint32_t)(attempt + 17));
+
+    if (sampleContext->split.valid) {
+        DealFromSplit(&sampleContext->split, dealSeed, nextHand, otherHand);
+        return;
+    }
+    {
+        Cards shuffled = *sampleContext->unknown;
+
+        ShuffleSample(&shuffled, dealSeed);
+        Cards_Clear(nextHand);
+        Cards_Clear(otherHand);
+        for (int i = 0; i < sampleContext->nextCards; ++i) {
+            Cards_Push(nextHand, shuffled.items[i]);
+        }
+        for (int i = 0; i < sampleContext->otherCards; ++i) {
+            Cards_Push(otherHand, shuffled.items[sampleContext->nextCards + i]);
+        }
+    }
+}
+
+/* The C++ `runSample` lambda.  Each slot index is unique, so sampleScores[slot] never
+ * races with another worker. */
+static void RunFastSample(const FastSampleContext *sampleContext, int slot)
+{
+    const int attempt = sampleContext->validAttemptIndices[slot];
     Cards nextHand;
     Cards otherHand;
     RolloutState state;
     int winner;
 
-    ShuffleSample(&shuffled, MixSeed(sampleContext->seed, (uint32_t)(sample + 17)));
-    Cards_Clear(&nextHand);
-    Cards_Clear(&otherHand);
-    for (int i = 0; i < sampleContext->nextCards; ++i) {
-        Cards_Push(&nextHand, shuffled.items[i]);
-    }
-    for (int i = 0; i < sampleContext->otherCards; ++i) {
-        Cards_Push(&otherHand, shuffled.items[sampleContext->nextCards + i]);
-    }
-    if (!IsConsistentWithPassHistory(&nextHand, sampleContext->next, sampleContext->context) ||
-        !IsConsistentWithPassHistory(&otherHand, sampleContext->other, sampleContext->context)) {
-        return;
-    }
-    sampleContext->sampleValid[sample] = 1;
+    DealFastSampleHands(sampleContext, attempt, &nextHand, &otherHand);
 
     memset(&state, 0, sizeof(state));
     state.hands[sampleContext->self] = sampleContext->candidate->remainder;
     state.hands[sampleContext->next] = nextHand;
     state.hands[sampleContext->other] = otherHand;
+    state.played[sampleContext->self] = true;
+    state.played[sampleContext->next] = nextHand.count < 16;
+    state.played[sampleContext->other] = otherHand.count < 16;
     state.currentIndex = sampleContext->next;
     state.lastMoveIndex = sampleContext->self;
     state.trickLeaderIndex = sampleContext->self;
@@ -1736,11 +2138,12 @@ static void RunFastSample(const FastSampleContext *sampleContext, int sample)
     state.config = Cfg(sampleContext->context);
 
     if (sampleContext->solve &&
-        SolverOutcomeScore(&state, sampleContext->self, &sampleContext->sampleScores[sample])) {
+        SolverOutcomeScore(&state, sampleContext->context, sampleContext->self,
+                           &sampleContext->sampleScores[slot])) {
         return;
     }
     winner = RolloutWinner(&state, sampleContext->self);
-    sampleContext->sampleScores[sample] = RolloutOutcomeScore(
+    sampleContext->sampleScores[slot] = RolloutOutcomeScore(
         &state, sampleContext->context, sampleContext->self, winner);
 }
 
@@ -1759,29 +2162,27 @@ static void FastSampleWorker(void *parameter)
         if (index >= task->sampleContext->validCount) {
             return;
         }
-        RunFastSample(task->sampleContext,
-                      task->sampleContext->validAttemptIndices[index]);
+        RunFastSample(task->sampleContext, index);
     }
 }
 
 static int FastRolloutBonus(const AiCandidate *candidate, const AiContext *context,
                             const Cards *unknown, int sampleCount)
 {
+    const StrongAiConfig *config = Cfg(context);
     FastSampleContext sampleContext;
     int validAttemptIndices[PDK_STRONG_SAMPLE_CAP];
-    int sampleScores[PDK_STRONG_SAMPLE_CAP * 4];
-    unsigned char sampleValid[PDK_STRONG_SAMPLE_CAP * 4];
+    int sampleScores[PDK_STRONG_SAMPLE_CAP];
     int attemptCount;
     int nextCards;
     int otherCards;
     int score = 0;
-    int validSamples = 0;
 
-    if (candidate->remainder.count > 10 && context->minOpponentRemainingCards > 8) {
+    if (!config->fullLeadPlan &&
+        candidate->remainder.count > 10 && context->minOpponentRemainingCards > 8) {
         return 0;
     }
-    /* The only two call sites pass 9 and 5; clamping keeps the fixed buffers safe if a
-     * third one ever appears. */
+    /* Clamping keeps the fixed buffers safe regardless of sampleCount setting. */
     if (sampleCount < 0) {
         sampleCount = 0;
     }
@@ -1789,6 +2190,7 @@ static int FastRolloutBonus(const AiCandidate *candidate, const AiContext *conte
         sampleCount = PDK_STRONG_SAMPLE_CAP;
     }
 
+    memset(&sampleContext, 0, sizeof(sampleContext));
     sampleContext.self = context->currentPlayerIndex;
     sampleContext.next = NextIndex(sampleContext.self);
     sampleContext.other = NextIndex(sampleContext.next);
@@ -1798,11 +2200,11 @@ static int FastRolloutBonus(const AiCandidate *candidate, const AiContext *conte
         return 0;
     }
 
-    sampleContext.solve = SolverEligible(Cfg(context), candidate, unknown->count);
+    sampleContext.solve = SolverEligible(config, candidate, unknown->count);
     if (sampleContext.solve) {
         /* Exact search per deal: a fixed number of sampled deals, never the full
          * enumeration, keeps the cost bounded. */
-        sampleCount = Cfg(context)->solverSamples;
+        sampleCount = config->solverSamples;
         if (sampleCount > PDK_STRONG_SAMPLE_CAP) {
             sampleCount = PDK_STRONG_SAMPLE_CAP;
         }
@@ -1816,9 +2218,8 @@ static int FastRolloutBonus(const AiCandidate *candidate, const AiContext *conte
         }
     }
 
-    attemptCount = sampleCount * 4;
+    attemptCount = sampleCount * (config->constrainedSample ? 12 : 4);
     memset(sampleScores, 0, sizeof(sampleScores));
-    memset(sampleValid, 0, sizeof(sampleValid));
 
     sampleContext.candidate = candidate;
     sampleContext.context = context;
@@ -1829,24 +2230,19 @@ static int FastRolloutBonus(const AiCandidate *candidate, const AiContext *conte
     sampleContext.otherCards = otherCards;
     sampleContext.seed = CandidateSeed(candidate, context);
     sampleContext.sampleScores = sampleScores;
-    sampleContext.sampleValid = sampleValid;
+
+    if (config->constrainedSample) {
+        BuildConstrainedSplit(unknown, sampleContext.next, sampleContext.other,
+                              nextCards, otherCards, context, &sampleContext.split);
+    }
 
     for (int sample = 0;
          sample < attemptCount && sampleContext.validCount < sampleCount;
          ++sample) {
-        Cards shuffled = *unknown;
         Cards nextHand;
         Cards otherHand;
 
-        ShuffleSample(&shuffled, MixSeed(sampleContext.seed, (uint32_t)(sample + 17)));
-        Cards_Clear(&nextHand);
-        Cards_Clear(&otherHand);
-        for (int i = 0; i < nextCards; ++i) {
-            Cards_Push(&nextHand, shuffled.items[i]);
-        }
-        for (int i = 0; i < otherCards; ++i) {
-            Cards_Push(&otherHand, shuffled.items[nextCards + i]);
-        }
+        DealFastSampleHands(&sampleContext, sample, &nextHand, &otherHand);
         if (IsConsistentWithPassHistory(&nextHand, sampleContext.next, context) &&
             IsConsistentWithPassHistory(&otherHand, sampleContext.other, context)) {
             validAttemptIndices[sampleContext.validCount++] = sample;
@@ -1863,20 +2259,14 @@ static int FastRolloutBonus(const AiCandidate *candidate, const AiContext *conte
         task.nextTask = &nextTask;
 
         RunWorkers(PDK_STRONG_WORKERS, FastSampleWorker, &task);
-    } else {
-        for (int i = 0; i < sampleContext.validCount; ++i) {
-            RunFastSample(&sampleContext, validAttemptIndices[i]);
-        }
+    } else if (sampleContext.validCount == 1) {
+        RunFastSample(&sampleContext, 0);
     }
 
-    for (int sample = 0; sample < attemptCount && validSamples < sampleCount; ++sample) {
-        if (sampleValid[sample] == 0) {
-            continue;
-        }
-        score += sampleScores[sample];
-        validSamples++;
+    for (int i = 0; i < sampleContext.validCount; ++i) {
+        score += sampleScores[i];
     }
-    return validSamples > 0 ? score / validSamples : 0;
+    return sampleContext.validCount > 0 ? score / sampleContext.validCount : 0;
 }
 
 /* ---- strong adjustments ------------------------------------------------ */
@@ -1914,10 +2304,47 @@ static bool ShouldUseRollout(const AiCandidate *candidate, const AiContext *cont
            context->minOpponentRemainingCards <= config->leadRolloutOpponentCards;
 }
 
+static int MaxStraightLen(const AiRankCounts *rc)
+{
+    int best = 0;
+    int run = 0;
+
+    for (Rank r = RANK_THREE; r <= RANK_ACE; ++r) {
+        if (rc->count[r] >= 1) {
+            run++;
+            if (run > best) {
+                best = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return best;
+}
+
+static int MaxPairRunLen(const AiRankCounts *rc)
+{
+    int best = 0;
+    int run = 0;
+
+    for (Rank r = RANK_THREE; r <= RANK_ACE; ++r) {
+        if (rc->count[r] >= 2) {
+            run++;
+            if (run > best) {
+                best = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return best;
+}
+
 static int StrongPostRolloutAdjustment(const AiCandidate *candidate,
                                       const AiContext *context)
 {
     int score = -Ai_KickerControlPenalty(candidate) * 10;
+    const StrongAiConfig *config = Cfg(context);
     const int threat = ThreatCards(context);
     const bool anyOpponentSingle = threat == 1;
     const bool singleBlocker = candidate->pattern.type == PATTERN_SINGLE &&
@@ -1926,12 +2353,17 @@ static int StrongPostRolloutAdjustment(const AiCandidate *candidate,
     const int teammate = TeammateIndex(context);
 
     if (anyOpponentSingle && singleBlocker && candidate->remainder.count > 0) {
-        score += RankValue(candidate->pattern.mainRank) * 180;
+        const bool nextIsSingle = context->nextPlayerRemainingCards == 1;
+        const int num = (config->tacticalUpgrades && !nextIsSingle) ? 3 : 5;
+        const int den = 5;
+        int blockScore = RankValue(candidate->pattern.mainRank) * 180;
+
         if (candidate->pattern.mainRank >= RANK_KING) {
-            score += 1100;
+            blockScore += 1100;
         } else if (candidate->pattern.mainRank <= RANK_TEN) {
-            score -= 900;
+            blockScore -= 900;
         }
+        score += (blockScore * num) / den;
     }
     if (Cfg(context)->endgameDefense && candidate->remainder.count > 0) {
         /* A hand of one or two cards can only follow a single or a pair (no bomb fits),
@@ -2026,8 +2458,66 @@ static int StrongAdjustment(const AiCandidate *candidate, const AiContext *conte
         AiRankCounts_Build(&candidate->remainder, &kept);
         for (Rank rank = RANK_THREE; rank <= RANK_KING; ++rank) {
             if (played.count[rank] > 0 && played.count[rank] + kept.count[rank] == 4) {
-                score -= 2200;
+                score -= Cfg(context)->tacticalUpgrades ? 3600 : 2200;
                 break;
+            }
+        }
+    }
+
+    if (Cfg(context)->tacticalUpgrades && candidate->remainder.count > 0) {
+        AiRankCounts playedCounts;
+        AiRankCounts keptCounts;
+        AiRankCounts beforeCounts;
+        int beforeStraight;
+        int afterStraight;
+        int beforePairRun;
+        int afterPairRun;
+
+        AiRankCounts_Build(&candidate->cards, &playedCounts);
+        AiRankCounts_Build(&candidate->remainder, &keptCounts);
+        memset(&beforeCounts, 0, sizeof(beforeCounts));
+        for (Rank r = RANK_THREE; r <= RANK_TWO; ++r) {
+            beforeCounts.count[r] = playedCounts.count[r] + keptCounts.count[r];
+        }
+
+        beforeStraight = MaxStraightLen(&beforeCounts);
+        afterStraight = MaxStraightLen(&keptCounts);
+        beforePairRun = MaxPairRunLen(&beforeCounts);
+        afterPairRun = MaxPairRunLen(&keptCounts);
+
+        /* Protect intact 5+ straights from being needlessly broken by kickers or non-urgent plays. */
+        if (beforeStraight >= 5 && afterStraight < 5 &&
+            candidate->pattern.type != PATTERN_STRAIGHT &&
+            candidate->pattern.type != PATTERN_PLANE &&
+            candidate->pattern.type != PATTERN_BOMB &&
+            context->minOpponentRemainingCards > 2) {
+            if (candidate->pattern.type == PATTERN_TRIPLE_WITH_PAIR) {
+                score -= 450;
+            } else if (candidate->pattern.type == PATTERN_SINGLE ||
+                       candidate->pattern.type == PATTERN_PAIR) {
+                score -= 350;
+            }
+        }
+
+        /* Protect consecutive pairs from being broken by singles/pairs/triple kickers. */
+        if (beforePairRun >= 2 && afterPairRun < beforePairRun &&
+            candidate->pattern.type != PATTERN_CONSECUTIVE_PAIRS &&
+            candidate->pattern.type != PATTERN_BOMB &&
+            context->minOpponentRemainingCards > 2) {
+            score -= 350;
+        }
+
+        /* Refund BasicAi's pair-disruption penalty when a triple+2 cleanly absorbs an
+         * entire small pair (33..88) without breaking a consecutive pair or a triple/bomb. */
+        if (candidate->pattern.type == PATTERN_TRIPLE_WITH_PAIR &&
+            beforePairRun == afterPairRun) {
+            for (Rank rank = RANK_THREE; rank <= RANK_EIGHT; ++rank) {
+                if (rank != candidate->pattern.mainRank &&
+                    playedCounts.count[rank] == 2 &&
+                    keptCounts.count[rank] == 0) {
+                    score += 320;
+                    break;
+                }
             }
         }
     }
@@ -2058,58 +2548,73 @@ static int StrongAdjustment(const AiCandidate *candidate, const AiContext *conte
         }
     }
 
-    if (!context->leading &&
-        context->previous.type == PATTERN_SINGLE &&
-        candidate->pattern.type == PATTERN_SINGLE &&
-        context->ownRemainingCards > 10 &&
-        context->minOpponentRemainingCards > 5 &&
-        RankValue(context->previous.mainRank) <= RankValue(RANK_SEVEN) &&
-        candidate->pattern.mainRank >= RANK_KING) {
-        const int previousRank = RankValue(context->previous.mainRank);
-        const int candidateRank = RankValue(candidate->pattern.mainRank);
-        bool lowerBeaterExists = false;
+    /* Spring-escape urgency: when still at 16 cards (never played) and an opponent is
+     * getting low, relax conservative follow penalties so we can seize a trick and avoid -32. */
+    {
+        const bool springUrgent = Cfg(context)->tacticalUpgrades &&
+            !context->leading &&
+            context->ownRemainingCards == 16 &&
+            context->minOpponentRemainingCards <= 7;
 
-        for (int i = 0; i < candidate->remainder.count; ++i) {
-            const int rankValue = RankValue(candidate->remainder.items[i].rank);
+        if (springUrgent) {
+            score += 250 + RankValue(candidate->pattern.mainRank) * 40;
+        }
 
-            if (rankValue > previousRank && rankValue < candidateRank) {
-                lowerBeaterExists = true;
-                break;
+        if (!springUrgent &&
+            !context->leading &&
+            context->previous.type == PATTERN_SINGLE &&
+            candidate->pattern.type == PATTERN_SINGLE &&
+            context->ownRemainingCards > 10 &&
+            context->minOpponentRemainingCards > 5 &&
+            RankValue(context->previous.mainRank) <= RankValue(RANK_SEVEN) &&
+            candidate->pattern.mainRank >= RANK_KING) {
+            const int previousRank = RankValue(context->previous.mainRank);
+            const int candidateRank = RankValue(candidate->pattern.mainRank);
+            bool lowerBeaterExists = false;
+
+            for (int i = 0; i < candidate->remainder.count; ++i) {
+                const int rankValue = RankValue(candidate->remainder.items[i].rank);
+
+                if (rankValue > previousRank && rankValue < candidateRank) {
+                    lowerBeaterExists = true;
+                    break;
+                }
+            }
+            if (lowerBeaterExists) {
+                score -= candidate->pattern.mainRank == RANK_TWO ? 1900 : 1150;
             }
         }
-        if (lowerBeaterExists) {
-            score -= candidate->pattern.mainRank == RANK_TWO ? 1900 : 1150;
-        }
-    }
 
-    if (!context->leading && candidate->remainder.count > 0 &&
-        context->minOpponentRemainingCards > 2 &&
-        (candidate->pattern.type == PATTERN_SINGLE ||
-         candidate->pattern.type == PATTERN_PAIR)) {
-        AiRankCounts playedCounts;
-        AiRankCounts beforeCounts;
-        Cards before;
+        if (!springUrgent &&
+            !context->leading && candidate->remainder.count > 0 &&
+            context->minOpponentRemainingCards > 2 &&
+            (candidate->pattern.type == PATTERN_SINGLE ||
+             candidate->pattern.type == PATTERN_PAIR)) {
+            AiRankCounts playedCounts;
+            AiRankCounts beforeCounts;
+            Cards before;
 
-        AiRankCounts_Build(&candidate->cards, &playedCounts);
-        before = candidate->remainder;
-        Cards_Append(&before, &candidate->cards);
-        AiRankCounts_Build(&before, &beforeCounts);
-        /* Ascending rank order over the ranks actually played, exactly like the old
-         * std::map iteration. */
-        for (Rank rank = RANK_THREE; rank <= RANK_TWO; ++rank) {
-            const int playedCount = playedCounts.count[rank];
-            int beforeCount;
+            AiRankCounts_Build(&candidate->cards, &playedCounts);
+            before = candidate->remainder;
+            Cards_Append(&before, &candidate->cards);
+            AiRankCounts_Build(&before, &beforeCounts);
+            /* Ascending rank order over the ranks actually played, exactly like the old
+             * std::map iteration. */
+            for (Rank rank = RANK_THREE; rank <= RANK_TWO; ++rank) {
+                const int playedCount = playedCounts.count[rank];
+                int beforeCount;
 
-            if (playedCount == 0) {
-                continue;
-            }
-            beforeCount = beforeCounts.count[rank];
-            if (beforeCount >= 4 && playedCount < 4) {
-                score -= 1700 + RankValue(rank) * 24;
-            } else if (beforeCount == 3 && playedCount < 3) {
-                score -= 1180 + RankValue(rank) * 24;
-            } else if (beforeCount == 2 && playedCount == 1) {
-                score -= 420 + RankValue(rank) * 12;
+                if (playedCount == 0) {
+                    continue;
+                }
+                beforeCount = beforeCounts.count[rank];
+                if (beforeCount >= 4 && playedCount < 4) {
+                    score -= 1700 + RankValue(rank) * 24;
+                } else if (beforeCount == 3 && playedCount < 3) {
+                    score -= 1180 + RankValue(rank) * 24;
+                } else if (beforeCount == 2 && playedCount == 1) {
+                    score -= 420 + RankValue(rank) * 12;
+                }
             }
         }
     }
@@ -2320,7 +2825,8 @@ static AiMoveChoice ChooseStrongMove(const Cards *hand, const AiContext *context
     for (int i = 0; i < planLimit; ++i) {
         AiCandidate *candidate = &candidates.items[i];
 
-        if (!context->leading || candidate->remainder.count <= 12) {
+        if (!context->leading || config->fullLeadPlan ||
+            candidate->remainder.count <= 12) {
             const int planBonus = LeadCountPlanBonus(&candidate->remainder);
             const bool strongEarlyLead =
                 context->currentPlayerIndex == context->roundLeaderIndex &&
@@ -2331,7 +2837,9 @@ static AiMoveChoice ChooseStrongMove(const Cards *hand, const AiContext *context
 
             candidate->score += context->leading ? planBonus * leadPlanWeight : planBonus;
         }
-        if (!context->leading && context->currentTrickPassCount > 0 &&
+        if (!context->leading &&
+            (context->currentTrickPassCount > 0 ||
+             (config->followAllRollout && candidates.count > 1)) &&
             candidate->remainder.count <= 10) {
             candidate->score += CachedUnknownSampledControlBonus(
                 candidate, context, UnknownCache_Get(&unknown, hand, context));
@@ -2352,7 +2860,7 @@ static AiMoveChoice ChooseStrongMove(const Cards *hand, const AiContext *context
     if (useStrongLeadPlanner) {
         for (int i = 0; i < rolloutLimit; ++i) {
             const AiCandidate *candidate = &candidates.items[i];
-            const int plan = candidate->remainder.count <= 12
+            const int plan = (config->fullLeadPlan || candidate->remainder.count <= 12)
                 ? MinimumLeadCount(&candidate->remainder)
                 : 99;
 
@@ -2361,63 +2869,134 @@ static AiMoveChoice ChooseStrongMove(const Cards *hand, const AiContext *context
             }
         }
     }
-    for (int i = 0; i < rolloutLimit; ++i) {
-        AiCandidate *candidate = &candidates.items[i];
-        bool replacedByRollout = false;
-        bool useFollowRollout;
-        int plannerCandidatePlan;
-        bool canWinStrongPlanner;
+    {
+        const Cards *unknownCards = NULL;
+        bool decisionUseLeadRollout = false;
+        bool decisionUseFollowRollout = false;
+        bool decisionEarlyLeadRollout = false;
 
-        if (candidate->remainder.count == 0) {
-            continue;
-        }
-        useFollowRollout = !context->leading &&
-            ((context->currentTrickPassCount > 0 &&
-              candidate->remainder.count <= config->followRolloutRemainder) ||
-             SolverEligible(config, candidate, UnknownCache_Get(&unknown, hand, context)->count));
-        plannerCandidatePlan = useStrongLeadPlanner && candidate->remainder.count <= 12
-            ? MinimumLeadCount(&candidate->remainder)
-            : 99;
-        canWinStrongPlanner = !useStrongLeadPlanner ||
-            plannerCandidatePlan == strongPlannerBestPlan;
-        if (canWinStrongPlanner &&
-            (context->leading ? ShouldUseRollout(candidate, context) : useFollowRollout)) {
-            const int rolloutBonus = FastRolloutBonus(
-                candidate, context, UnknownCache_Get(&unknown, hand, context),
-                useStrongLeadPlanner ? config->leadSamples : config->otherSamples);
+        if (config->fullLeadPlan) {
+            for (int i = 0; i < rolloutLimit; ++i) {
+                const AiCandidate *c = &candidates.items[i];
 
-            candidate->score = rolloutBonus * 24 + candidate->score / 120;
-            replacedByRollout = true;
+                if (c->remainder.count == 0) {
+                    continue;
+                }
+                if (context->leading) {
+                    if (ShouldUseRollout(c, context)) {
+                        decisionUseLeadRollout = true;
+                        break;
+                    }
+                } else {
+                    if (unknownCards == NULL) {
+                        unknownCards = UnknownCache_Get(&unknown, hand, context);
+                    }
+                    if (((context->currentTrickPassCount > 0 ||
+                          (config->followAllRollout && candidates.count > 1)) &&
+                         (c->remainder.count <= config->followRolloutRemainder ||
+                          (config->followAllRollout &&
+                           context->minOpponentRemainingCards <= 8))) ||
+                        SolverEligible(config, c, unknownCards->count)) {
+                        decisionUseFollowRollout = true;
+                        break;
+                    }
+                }
+            }
+            if (context->leading && !decisionUseLeadRollout &&
+                config->earlyLeadRollout && candidates.count > 1) {
+                decisionEarlyLeadRollout = true;
+                decisionUseLeadRollout = true;
+            }
         }
-        candidate->score += StrongPostRolloutAdjustment(candidate, context);
-        if (replacedByRollout && hand->count <= 7 &&
-            PartialBombCardsUsed(candidate, hand) > 0) {
-            candidate->score -= candidate->disruptionPenalty * 2;
-        }
-        if (replacedByRollout &&
-            context->leading &&
-            context->currentPlayerIndex == context->roundLeaderIndex &&
-            context->ownRemainingCards >= 13) {
-            candidate->score += LeadCountPlanBonus(&candidate->remainder) * 3;
-        }
-        if (!context->leading && candidate->remainder.count > 0 &&
-            context->ownRemainingCards <= 4 &&
-            context->minOpponentRemainingCards > 4 &&
-            (candidate->pattern.type == PATTERN_SINGLE ||
-             candidate->pattern.type == PATTERN_PAIR)) {
-            candidate->score -= RankValue(candidate->pattern.mainRank) * 30;
+
+        for (int i = 0; i < rolloutLimit; ++i) {
+            AiCandidate *candidate = &candidates.items[i];
+            bool replacedByRollout = false;
+            bool useFollowRollout;
+            bool useLeadRollout;
+            int plannerCandidatePlan;
+            bool canWinStrongPlanner;
+
+            if (candidate->remainder.count == 0) {
+                continue;
+            }
+            if (config->fullLeadPlan) {
+                useLeadRollout = decisionUseLeadRollout;
+                useFollowRollout = decisionUseFollowRollout;
+            } else {
+                useLeadRollout = ShouldUseRollout(candidate, context);
+                useFollowRollout = !context->leading &&
+                    ((context->currentTrickPassCount > 0 &&
+                      candidate->remainder.count <= config->followRolloutRemainder) ||
+                     SolverEligible(config, candidate,
+                                    UnknownCache_Get(&unknown, hand, context)->count));
+            }
+            plannerCandidatePlan = useStrongLeadPlanner &&
+                (config->fullLeadPlan || candidate->remainder.count <= 12)
+                ? MinimumLeadCount(&candidate->remainder)
+                : 99;
+            canWinStrongPlanner = !useStrongLeadPlanner ||
+                config->softLeadPlanner ||
+                plannerCandidatePlan == strongPlannerBestPlan;
+            if (canWinStrongPlanner &&
+                (context->leading ? useLeadRollout : useFollowRollout)) {
+                const bool earlyLargeHandLead = context->leading &&
+                    config->earlyLeadRollout &&
+                    context->ownRemainingCards >= 13 &&
+                    context->minOpponentRemainingCards > 8;
+                const bool firstFollowerMidgame = !context->leading &&
+                    config->followAllRollout &&
+                    context->currentTrickPassCount == 0 &&
+                    context->minOpponentRemainingCards > 6;
+                int sampleCount = useStrongLeadPlanner
+                    ? config->leadSamples
+                    : config->otherSamples;
+
+                if (earlyLargeHandLead) {
+                    sampleCount = decisionEarlyLeadRollout ? 9 : 15;
+                } else if (firstFollowerMidgame && sampleCount > 9) {
+                    sampleCount = 9;
+                }
+                {
+                    const int rolloutBonus = FastRolloutBonus(
+                        candidate, context, UnknownCache_Get(&unknown, hand, context),
+                        sampleCount);
+
+                    candidate->score = rolloutBonus * 24 + candidate->score / 120;
+                    replacedByRollout = true;
+                }
+            }
+            candidate->score += StrongPostRolloutAdjustment(candidate, context);
+            if (replacedByRollout &&
+                (hand->count <= 7 || config->rolloutBombScore) &&
+                PartialBombCardsUsed(candidate, hand) > 0) {
+                candidate->score -= candidate->disruptionPenalty * 2;
+            }
+            if (replacedByRollout &&
+                context->leading &&
+                context->currentPlayerIndex == context->roundLeaderIndex &&
+                context->ownRemainingCards >= 13) {
+                candidate->score += LeadCountPlanBonus(&candidate->remainder) * 3;
+            }
+            if (!context->leading && candidate->remainder.count > 0 &&
+                context->ownRemainingCards <= 4 &&
+                context->minOpponentRemainingCards > 4 &&
+                (candidate->pattern.type == PATTERN_SINGLE ||
+                 candidate->pattern.type == PATTERN_PAIR)) {
+                candidate->score -= RankValue(candidate->pattern.mainRank) * 30;
+            }
         }
     }
     SortCandidates(candidates.items, rolloutLimit, StrongCandidateLess);
 
     best = &candidates.items[0];
-    if (useStrongLeadPlanner) {
+    if (useStrongLeadPlanner && !config->softLeadPlanner) {
         const int plannerLimit = candidates.count < 8 ? candidates.count : 8;
         long long bestSelectionScore = -0x7fffffffffffffffLL;
 
         for (int i = 0; i < plannerLimit; ++i) {
             const AiCandidate *candidate = &candidates.items[i];
-            const int candidatePlan = candidate->remainder.count <= 12
+            const int candidatePlan = (config->fullLeadPlan || candidate->remainder.count <= 12)
                 ? MinimumLeadCount(&candidate->remainder)
                 : 99;
             long long selectionScore;

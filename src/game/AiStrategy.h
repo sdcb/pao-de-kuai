@@ -161,9 +161,12 @@ typedef struct StrongAiConfig {
     /* Exact endgame search (EndgameSolver) in place of the rollout once every hand is
      * small: used when the three hands hold at most solverMaxCards cards after the
      * candidate, with solverSamples deals of the unknown cards, solverNodes nodes per
-     * deal (a deal that needs more falls back to the rollout), and the human seat's
-     * points scaled by solverScale into rollout-score units. */
+     * deal (a deal that needs more falls back to the rollout).
+     * solverMode: 0 = legacy 2v1 minimax (teamPlay only), 1 = fair paranoid
+     * (self vs worst-case opponents), 2 = fair 3-player Max^n, 3 = Max^n with paranoid
+     * fallback. */
     bool endgameSolver;
+    int solverMode;
     int solverMaxCards;
     int solverSamples;
     int solverNodes;
@@ -173,11 +176,25 @@ typedef struct StrongAiConfig {
     /* Leading a low single to a next-seat teammate who has not played yet, so it can
      * escape the 32-point spring, earns this much (0 = off). */
     int springRescueBonus;
+    /* Structural improvements (StrongAI 2.4; kept off in V22 for frozen comparison). */
+    bool fullLeadPlan;       /* apply LeadCountPlanBonus uniformly up to 16 cards (fixes <=12 cliff) */
+    bool softLeadPlanner;    /* do not hard-disqualify plan > bestPlan candidates from rollout/selection */
+    bool rolloutBombScore;   /* track unbeaten/beaten bombs (+20/-10) and played[] springs in rollouts */
+    bool constrainedSample;  /* pre-assign cards forced by single-pass history when sampling */
+    bool followAllRollout;   /* allow follow rollouts even when currentTrickPassCount == 0 */
+    bool earlyLeadRollout;   /* allow lightweight rollouts on early leads (11..15 remainder) */
+    bool tacticalUpgrades;   /* straight protection, clean pair kickers, 16-card spring escape, seat-aware 1-card defense */
 } StrongAiConfig;
 
 StrongAiConfig StrongAiConfig_Default(void);
 /* StrongAI 2.2 exactly, kept as the reference opponent for tuning. */
 StrongAiConfig StrongAiConfig_V22(void);
+
+/*
+ * Exact minimum number of leads that empty a hand (exposed for unit tests to verify
+ * against the subset-DP reference).
+ */
+int StrongAi_MinimumLeadCount(const Cards *cards);
 
 typedef struct AiContext {
     bool leading;

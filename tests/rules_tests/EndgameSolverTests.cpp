@@ -321,3 +321,184 @@ TEST_CASE("endgame solver gives up beyond its node budget") {
     CHECK(value == 12345);
     CHECK(Endgame_Solve(&position, 0, 1000000, &value));
 }
+
+namespace {
+
+bool ReferenceFairBetter(const EndgameFairResult& lhs, const EndgameFairResult& rhs, int seat) {
+    const int next = Endgame_NextSeat(seat);
+    const int other = Endgame_NextSeat(next);
+    if (lhs.scores[seat] != rhs.scores[seat]) {
+        return lhs.scores[seat] > rhs.scores[seat];
+    }
+    if ((lhs.winner == seat) != (rhs.winner == seat)) {
+        return lhs.winner == seat;
+    }
+    const int lhsMaxOpp = std::max(lhs.scores[next], lhs.scores[other]);
+    const int rhsMaxOpp = std::max(rhs.scores[next], rhs.scores[other]);
+    if (lhsMaxOpp != rhsMaxOpp) {
+        return lhsMaxOpp < rhsMaxOpp;
+    }
+    if (lhs.scores[next] != rhs.scores[next]) {
+        return lhs.scores[next] < rhs.scores[next];
+    }
+    return (lhs.winner == next) < (rhs.winner == next);
+}
+
+EndgameFairResult ReferenceFairValue(const EndgamePosition& p) {
+    const Cards hand = CardsOf(p.counts[p.current]);
+    std::vector<std::pair<RankCounts, HandPattern>> plays;
+    for (int mask = 1; mask < (1 << hand.count); ++mask) {
+        Cards play;
+        Cards_Clear(&play);
+        for (int i = 0; i < hand.count; ++i) {
+            if ((mask & (1 << i)) != 0) {
+                Cards_Push(&play, hand.items[i]);
+            }
+        }
+        const MoveValidation validation = p.hasLast
+            ? ::ValidateFollow(&play, &p.last, hand.count)
+            : ::ValidateLead(&play, hand.count);
+        if (validation.ok) {
+            plays.emplace_back(CountsOf(play), validation.pattern);
+        }
+    }
+    if (plays.empty()) {
+        EndgamePosition child = p;
+        bool bombScored = false;
+        int bombOwner = 0;
+        child.passCount++;
+        if (child.passCount >= 2) {
+            if (child.last.type == PATTERN_BOMB) {
+                bombScored = true;
+                bombOwner = child.lastMover;
+            }
+            child.hasLast = false;
+            child.current = child.lastMover;
+            child.passCount = 0;
+        } else {
+            child.current = Endgame_NextSeat(child.current);
+        }
+        EndgameFairResult result = ReferenceFairValue(child);
+        if (bombScored) {
+            for (int seat = 0; seat < 3; ++seat) {
+                result.scores[seat] += seat == bombOwner ? 20 : -10;
+            }
+        }
+        return result;
+    }
+
+    EndgameFairResult best{};
+    bool haveBest = false;
+    for (const auto& [counts, pattern] : plays) {
+        EndgamePosition child = p;
+        for (int rank = RANK_THREE; rank <= RANK_TWO; ++rank) {
+            child.counts[p.current][rank] =
+                static_cast<uint8_t>(child.counts[p.current][rank] - counts[rank]);
+        }
+        child.played[p.current] = true;
+        EndgameFairResult value{};
+        if (CardCount(child.counts[p.current]) == 0) {
+            value.winner = p.current;
+            int winPts = 0;
+            for (int seat = 0; seat < 3; ++seat) {
+                if (seat != p.current) {
+                    const int loss = LoserPoints(child, seat);
+                    value.scores[seat] = -loss;
+                    winPts += loss;
+                }
+            }
+            value.scores[p.current] = winPts;
+            if (pattern.type == PATTERN_BOMB) {
+                for (int seat = 0; seat < 3; ++seat) {
+                    value.scores[seat] += seat == p.current ? 20 : -10;
+                }
+            }
+        } else {
+            child.last = pattern;
+            child.hasLast = true;
+            child.lastMover = p.current;
+            child.passCount = 0;
+            child.current = Endgame_NextSeat(p.current);
+            value = ReferenceFairValue(child);
+        }
+        if (!haveBest || ReferenceFairBetter(value, best, p.current)) {
+            best = value;
+            haveBest = true;
+        }
+    }
+    return best;
+}
+
+EndgamePosition RotatePosition(const EndgamePosition& p, int shift) {
+    EndgamePosition r = p;
+    for (int seat = 0; seat < 3; ++seat) {
+        const int dst = (seat + shift) % 3;
+        std::memcpy(r.counts[dst], p.counts[seat], sizeof(r.counts[dst]));
+        r.played[dst] = p.played[seat];
+    }
+    r.current = (p.current + shift) % 3;
+    r.lastMover = (p.lastMover + shift) % 3;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("fair 3-player Max^n endgame solver matches brute-force reference and is seat-symmetric") {
+    Cards sortedDeck = rules::CreatePaoDeKuaiDeck();
+    std::sort(sortedDeck.items, sortedDeck.items + sortedDeck.count,
+        [](Card lhs, Card rhs) { return lhs.rank < rhs.rank; });
+    std::mt19937 rng(20261125u);
+    int solved = 0;
+    int bombs = 0;
+
+    for (int round = 0; round < 200; ++round) {
+        Cards source = sortedDeck;
+        const int window = 20;
+        const bool withBomb = round % 4 == 0;
+        const int offset = withBomb
+            ? 4 * std::uniform_int_distribution<int>(0, 7)(rng)
+            : std::uniform_int_distribution<int>(0, source.count - window)(rng);
+        std::shuffle(source.items + offset + (withBomb ? 4 : 0), source.items + offset + window, rng);
+        EndgamePosition position{};
+        int next = offset;
+        for (int seat = 0; seat < 3; ++seat) {
+            const int size = withBomb && seat == 0 ? 5 : std::uniform_int_distribution<int>(1, 4)(rng);
+            Cards hand;
+            Cards_Clear(&hand);
+            for (int i = 0; i < size; ++i) {
+                Cards_Push(&hand, source.items[next++]);
+            }
+            SetHand(position, seat, hand);
+            position.played[seat] = std::uniform_int_distribution<int>(0, 3)(rng) != 0;
+            for (int rank = RANK_THREE; rank <= RANK_TWO; ++rank) {
+                bombs += position.counts[seat][rank] == 4 ? 1 : 0;
+            }
+        }
+        position.current = std::uniform_int_distribution<int>(0, 2)(rng);
+        position.lastMover = position.current;
+
+        EndgameFairResult actual{};
+        REQUIRE(Endgame_SolveFair(&position, 10000000, &actual));
+        const EndgameFairResult expected = ReferenceFairValue(position);
+        INFO("round " << round << " current " << position.current);
+        CHECK(actual.scores[0] + actual.scores[1] + actual.scores[2] == 0);
+        CHECK(actual.scores[0] == expected.scores[0]);
+        CHECK(actual.scores[1] == expected.scores[1]);
+        CHECK(actual.scores[2] == expected.scores[2]);
+        CHECK(actual.winner == expected.winner);
+
+        // Seat-rotation invariance: rotating seats (0,1,2)->(1,2,0) must rotate the result identically.
+        if (round < 50) {
+            const EndgamePosition rotated = RotatePosition(position, 1);
+            EndgameFairResult rotActual{};
+            REQUIRE(Endgame_SolveFair(&rotated, 10000000, &rotActual));
+            CHECK(rotActual.scores[1] == actual.scores[0]);
+            CHECK(rotActual.scores[2] == actual.scores[1]);
+            CHECK(rotActual.scores[0] == actual.scores[2]);
+            CHECK(rotActual.winner == (actual.winner + 1) % 3);
+        }
+        solved++;
+    }
+    CHECK(solved == 200);
+    CHECK(bombs > 0);
+}

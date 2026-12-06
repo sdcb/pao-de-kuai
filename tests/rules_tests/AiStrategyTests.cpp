@@ -4,6 +4,10 @@
 #include "TestWeakAiStrategy.h"
 #include "game/CppCompat.h"
 
+#include <algorithm>
+#include <random>
+#include <vector>
+
 using namespace pdk;
 using tests::C;
 using tests::CountRank;
@@ -484,9 +488,9 @@ TEST_CASE("strong ai midgame lead does not split a pair when a singleton is avai
     }
 }
 
-TEST_CASE("strong ai feeds the other ai when it is next with one card left") {
-    // AI2 leads and AI1 (next in turn) has one card: the lowest single gives AI1 the best
-    // chance to go out, which is a win for the AI side.
+TEST_CASE("strong ai blocks the other ai instead of feeding it when next with one card left") {
+    // Fair 3-player rule: AI2 must treat a one-card AI1 as an opponent and block with a
+    // high single rather than feeding it the lowest single.
     game::StrongAiStrategy ai;
     const rules::Cards hand = MakeCards({
         C(RANK_THREE),
@@ -505,7 +509,7 @@ TEST_CASE("strong ai feeds the other ai when it is next with one card left") {
 
     CHECK_FALSE(choice.pass);
     CHECK(choice.pattern.type == PATTERN_SINGLE);
-    CHECK(choice.pattern.mainRank == RANK_THREE);
+    CHECK(choice.pattern.mainRank == RANK_ACE);
 }
 
 TEST_CASE("strong ai leads a pattern a two-card human cannot follow") {
@@ -527,4 +531,160 @@ TEST_CASE("strong ai leads a pattern a two-card human cannot follow") {
 
     CHECK_FALSE(choice.pass);
     CHECK(choice.pattern.type == PATTERN_STRAIGHT);
+}
+
+namespace {
+
+// Brute-force 2^n set-cover reference for MinimumLeadCount (true Pao De Kuai rules:
+// at most one lead in the partition — the final lead — may be a short final triple/plane).
+int ReferenceMinimumLeadCount(const rules::Cards& cards) {
+    const int n = static_cast<int>(cards.size());
+    if (n == 0) {
+        return 0;
+    }
+    const int fullMask = (1 << n) - 1;
+    std::vector<int> normalLegal;
+    std::vector<int> shortLegal;
+    for (int mask = 1; mask <= fullMask; ++mask) {
+        ::Cards play;
+        Cards_Clear(&play);
+        for (int i = 0; i < n; ++i) {
+            if ((mask & (1 << i)) != 0) {
+                Cards_Push(&play, cards[static_cast<std::size_t>(i)]);
+            }
+        }
+        HandPattern pat{};
+        const bool isNormal = IdentifyPatternOnly(&play, play.count + 1, true, &pat, nullptr);
+        if (isNormal) {
+            normalLegal.push_back(mask);
+        } else if (IdentifyPatternOnly(&play, play.count, true, &pat, nullptr)) {
+            shortLegal.push_back(mask);
+        }
+    }
+    std::vector<int> dp(static_cast<std::size_t>(fullMask + 1), 99);
+    dp[0] = 0;
+    for (int rem = 1; rem <= fullMask; ++rem) {
+        int first = 0;
+        while ((rem & (1 << first)) == 0) {
+            ++first;
+        }
+        int best = 99;
+        for (int m : normalLegal) {
+            if ((m & (1 << first)) != 0 && (m & rem) == m) {
+                const int cand = 1 + dp[static_cast<std::size_t>(rem ^ m)];
+                if (cand < best) {
+                    best = cand;
+                }
+            }
+        }
+        dp[static_cast<std::size_t>(rem)] = best;
+    }
+    int bestTotal = dp[static_cast<std::size_t>(fullMask)];
+    for (int s : shortLegal) {
+        const int cand = 1 + dp[static_cast<std::size_t>(fullMask ^ s)];
+        if (cand < bestTotal) {
+            bestTotal = cand;
+        }
+    }
+    return bestTotal;
+}
+
+} // namespace
+
+TEST_CASE("fast MinimumLeadCount matches brute-force 2^n subset DP on random hands") {
+    ::Cards sortedDeck = rules::CreatePaoDeKuaiDeck();
+    std::sort(sortedDeck.items, sortedDeck.items + sortedDeck.count,
+        [](Card lhs, Card rhs) { return lhs.rank < rhs.rank; });
+    std::mt19937 rng(20261126u);
+
+    for (int trial = 0; trial < 400; ++trial) {
+        ::Cards source = sortedDeck;
+        const int window = (trial % 2 == 0) ? 20 : source.count;
+        const int offset = (window < source.count)
+            ? std::uniform_int_distribution<int>(0, source.count - window)(rng)
+            : 0;
+        std::shuffle(source.items + offset, source.items + offset + window, rng);
+        const int size = std::uniform_int_distribution<int>(1, 11)(rng);
+        rules::Cards hand;
+        ::Cards cHand;
+        Cards_Clear(&cHand);
+        for (int i = 0; i < size; ++i) {
+            hand.push_back(source.items[offset + i]);
+            Cards_Push(&cHand, source.items[offset + i]);
+        }
+        const int expected = ReferenceMinimumLeadCount(hand);
+        const int actual = StrongAi_MinimumLeadCount(&cHand);
+        INFO("trial=" << trial << " size=" << size);
+        CHECK(actual == expected);
+    }
+
+    // Also test explicit 4-of-a-kind + triple / plane edge cases.
+    const std::vector<rules::Cards> edgeCases = {
+        MakeCards({C(RANK_THREE), C(RANK_THREE, SUIT_HEARTS), C(RANK_THREE, SUIT_DIAMONDS), C(RANK_THREE, SUIT_CLUBS), C(RANK_FOUR)}),
+        MakeCards({C(RANK_THREE), C(RANK_THREE, SUIT_HEARTS), C(RANK_THREE, SUIT_DIAMONDS), C(RANK_THREE, SUIT_CLUBS), C(RANK_FOUR), C(RANK_FIVE)}),
+        MakeCards({C(RANK_THREE), C(RANK_THREE, SUIT_HEARTS), C(RANK_THREE, SUIT_DIAMONDS), C(RANK_THREE, SUIT_CLUBS),
+                   C(RANK_FOUR), C(RANK_FOUR, SUIT_HEARTS), C(RANK_FOUR, SUIT_DIAMONDS), C(RANK_FIVE)}),
+        MakeCards({C(RANK_THREE), C(RANK_THREE, SUIT_HEARTS), C(RANK_THREE, SUIT_DIAMONDS), C(RANK_THREE, SUIT_CLUBS),
+                   C(RANK_FOUR), C(RANK_FOUR, SUIT_HEARTS), C(RANK_FOUR, SUIT_DIAMONDS), C(RANK_FOUR, SUIT_CLUBS), C(RANK_FIVE)}),
+        MakeCards({C(RANK_FIVE), C(RANK_FIVE, SUIT_HEARTS), C(RANK_FIVE, SUIT_DIAMONDS), C(RANK_FIVE, SUIT_CLUBS),
+                   C(RANK_SEVEN), C(RANK_EIGHT), C(RANK_EIGHT, SUIT_HEARTS), C(RANK_EIGHT, SUIT_DIAMONDS), C(RANK_NINE), C(RANK_KING)}),
+    };
+    for (std::size_t idx = 0; idx < edgeCases.size(); ++idx) {
+        ::Cards cHand;
+        Cards_Clear(&cHand);
+        for (const Card& c : edgeCases[idx]) {
+            Cards_Push(&cHand, c);
+        }
+        INFO("edgeCase=" << idx);
+        CHECK(StrongAi_MinimumLeadCount(&cHand) == ReferenceMinimumLeadCount(edgeCases[idx]));
+    }
+}
+
+TEST_CASE("strong ai does not split a bomb on 10-card lead just to force plan=1") {
+    // Real round-trace regression: hand 5555 7 888 9 K.
+    // Hard planner used to force 888+5+9 (splitting 5555!) because rem 555+7+K had plan=1,
+    // throwing away 888+7+9 leaving 5555+K (bomb +20 and control).
+    game::StrongAiStrategy ai;
+    const rules::Cards hand = MakeCards({
+        C(RANK_FIVE), C(RANK_FIVE, SUIT_HEARTS), C(RANK_FIVE, SUIT_DIAMONDS), C(RANK_FIVE, SUIT_CLUBS),
+        C(RANK_SEVEN),
+        C(RANK_EIGHT), C(RANK_EIGHT, SUIT_HEARTS), C(RANK_EIGHT, SUIT_DIAMONDS),
+        C(RANK_NINE), C(RANK_KING)
+    });
+    game::AiContext context = LeadContext(static_cast<int>(hand.size()), 10, 10);
+    context.currentPlayerIndex = rules::PlayerIndex(PLAYER_AI1);
+    context.roundLeaderIndex = rules::PlayerIndex(PLAYER_AI1);
+    game::SetRemainingCards(context, 10, static_cast<int>(hand.size()), 10);
+
+    const game::AiMoveChoice choice = ai.ChooseMove(hand, context);
+
+    CHECK_FALSE(choice.pass);
+    const int fivesUsed = CountRank(choice.cards, RANK_FIVE);
+    CHECK((fivesUsed == 0 || fivesUsed == 4));
+}
+
+TEST_CASE("strong ai turn-1 lead does not split consecutive pairs for a single pair") {
+    // Real round-trace regression: 16-card opening hand with 334455 consecutive pairs
+    // used to skip consecutive pairs because rem=10 got LeadCountPlanBonus penalty while
+    // a 2-card pair left rem=14 (>12) and got 0.
+    game::StrongAiStrategy ai;
+    const rules::Cards hand = MakeCards({
+        C(RANK_THREE, SUIT_SPADES), C(RANK_THREE, SUIT_HEARTS),
+        C(RANK_FOUR), C(RANK_FOUR, SUIT_HEARTS),
+        C(RANK_FIVE), C(RANK_FIVE, SUIT_HEARTS),
+        C(RANK_SEVEN), C(RANK_EIGHT), C(RANK_NINE),
+        C(RANK_TEN), C(RANK_TEN, SUIT_HEARTS),
+        C(RANK_JACK), C(RANK_QUEEN), C(RANK_KING),
+        C(RANK_ACE), C(RANK_TWO)
+    });
+    game::AiContext context = LeadContext(16, 16, 16);
+    context.currentPlayerIndex = rules::PlayerIndex(PLAYER_AI1);
+    context.roundLeaderIndex = rules::PlayerIndex(PLAYER_AI1);
+    game::SetRemainingCards(context, 16, 16, 16);
+
+    const game::AiMoveChoice choice = ai.ChooseMove(hand, context);
+
+    CHECK_FALSE(choice.pass);
+    CHECK(choice.pattern.type != PATTERN_PAIR);
+    CHECK(choice.cards.size() >= 4);
 }

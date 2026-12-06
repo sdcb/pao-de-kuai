@@ -4,6 +4,7 @@
 #include "game/CppCompat.h"
 #include "game/GameState.h"
 #include "game/LocalAiController.h"
+#include <cJSON.h>
 
 #include <algorithm>
 #include <chrono>
@@ -549,12 +550,20 @@ private:
             else if (key == "followRolloutRemainder") config.followRolloutRemainder = number;
             else if (key == "rolloutPolicy") config.rolloutPolicy = number;
             else if (key == "endgameSolver") config.endgameSolver = number != 0;
+            else if (key == "solverMode") config.solverMode = number;
             else if (key == "solverMaxCards") config.solverMaxCards = number;
             else if (key == "solverSamples") config.solverSamples = number;
             else if (key == "solverNodes") config.solverNodes = number;
             else if (key == "solverScale") config.solverScale = number;
             else if (key == "pairRunPenalty") config.pairRunPenalty = number;
             else if (key == "springRescueBonus") config.springRescueBonus = number;
+            else if (key == "fullLeadPlan") config.fullLeadPlan = number != 0;
+            else if (key == "softLeadPlanner") config.softLeadPlanner = number != 0;
+            else if (key == "rolloutBombScore") config.rolloutBombScore = number != 0;
+            else if (key == "constrainedSample") config.constrainedSample = number != 0;
+            else if (key == "followAllRollout") config.followAllRollout = number != 0;
+            else if (key == "earlyLeadRollout") config.earlyLeadRollout = number != 0;
+            else if (key == "tacticalUpgrades") config.tacticalUpgrades = number != 0;
             else FAIL("unknown PDK_AI_CANDIDATE key " << key);
         }
         start = end + 1;
@@ -1012,6 +1021,322 @@ TEST_CASE("disabled strong ai duel against a frozen 2.2 expert" * doctest::skip(
         PrintLineup("basic", result);
         CHECK(result.scores[0] + result.scores[1] + result.scores[2] == 0);
     }
+    if (lineup.find("solo") != std::string::npos) {
+        ConfiguredStrongAi expert1(::StrongAiConfig_V22());
+        ConfiguredStrongAi expert2(::StrongAiConfig_V22());
+        const LineupResult result = RunLineup({&candidate1, &expert1, &expert2}, seed, deals);
+        PrintLineup("solo_vs_2xV22", result);
+        CHECK(result.scores[0] + result.scores[1] + result.scores[2] == 0);
+    }
+    if (lineup.find("mirror") != std::string::npos) {
+        ConfiguredStrongAi candidate3(CandidateConfig());
+        const LineupResult result = RunLineup({&candidate1, &candidate2, &candidate3}, seed, deals);
+        PrintLineup("mirror", result);
+        CHECK(result.scores[0] + result.scores[1] + result.scores[2] == 0);
+    }
+}
+
+namespace {
+
+bool ParseCardCode(const char* text, ::Card* out) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    const std::string s(text);
+    if (s.size() < 2) {
+        return false;
+    }
+    const char suitChar = s.back();
+    const std::string rankPart = s.substr(0, s.size() - 1);
+    Rank rank = RANK_THREE;
+    if (rankPart == "3") rank = RANK_THREE;
+    else if (rankPart == "4") rank = RANK_FOUR;
+    else if (rankPart == "5") rank = RANK_FIVE;
+    else if (rankPart == "6") rank = RANK_SIX;
+    else if (rankPart == "7") rank = RANK_SEVEN;
+    else if (rankPart == "8") rank = RANK_EIGHT;
+    else if (rankPart == "9") rank = RANK_NINE;
+    else if (rankPart == "10") rank = RANK_TEN;
+    else if (rankPart == "J") rank = RANK_JACK;
+    else if (rankPart == "Q") rank = RANK_QUEEN;
+    else if (rankPart == "K") rank = RANK_KING;
+    else if (rankPart == "A") rank = RANK_ACE;
+    else if (rankPart == "2") rank = RANK_TWO;
+    else return false;
+
+    Suit suit = SUIT_SPADES;
+    if (suitChar == 'S') suit = SUIT_SPADES;
+    else if (suitChar == 'H') suit = SUIT_HEARTS;
+    else if (suitChar == 'C') suit = SUIT_CLUBS;
+    else if (suitChar == 'D') suit = SUIT_DIAMONDS;
+    else return false;
+
+    out->rank = rank;
+    out->suit = suit;
+    return true;
+}
+
+int ParseSeatName(const char* name) {
+    if (name == nullptr) return -1;
+    if (std::strcmp(name, "player") == 0) return 0;
+    if (std::strcmp(name, "ai1") == 0) return 1;
+    if (std::strcmp(name, "ai2") == 0) return 2;
+    return -1;
+}
+
+bool ParseCardsArray(const cJSON* arr, ::Cards* out) {
+    Cards_Clear(out);
+    if (!cJSON_IsArray(arr)) return false;
+    const int n = cJSON_GetArraySize(arr);
+    for (int i = 0; i < n; ++i) {
+        const cJSON* item = cJSON_GetArrayItem(arr, i);
+        ::Card card{};
+        if (!cJSON_IsString(item) || !ParseCardCode(item->valuestring, &card)) {
+            return false;
+        }
+        Cards_Push(out, card);
+    }
+    return true;
+}
+
+bool HasFourOfAKind(const ::Cards* hand) {
+    int counts[16] = {};
+    for (int i = 0; i < hand->count; ++i) {
+        counts[hand->items[i].rank]++;
+    }
+    for (int r = RANK_THREE; r <= RANK_KING; ++r) {
+        if (counts[r] == 4) return true;
+    }
+    return false;
+}
+
+bool MoveSplitsBomb(const ::Cards* hand, const ::Cards* played) {
+    if (played->count == 0 || played->count == hand->count) return false;
+    int handCounts[16] = {};
+    int playCounts[16] = {};
+    for (int i = 0; i < hand->count; ++i) handCounts[hand->items[i].rank]++;
+    for (int i = 0; i < played->count; ++i) playCounts[played->items[i].rank]++;
+    for (int r = RANK_THREE; r <= RANK_KING; ++r) {
+        if (handCounts[r] == 4 && playCounts[r] > 0 && playCounts[r] < 4) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RunTraceAudit() {
+    const char* value = std::getenv("PDK_RUN_TRACE_AUDIT");
+    return value != nullptr && value[0] != '\0';
+}
+
+} // namespace
+
+TEST_CASE("disabled audit strong ai on real round-traces" * doctest::skip(!RunTraceAudit())) {
+    const char* dirEnv = std::getenv("PDK_RUN_TRACE_AUDIT");
+    const std::filesystem::path root(dirEnv);
+    const char* limitEnv = std::getenv("PDK_TRACE_AUDIT_MAX_FILES");
+    const int maxFiles = limitEnv != nullptr && std::atoi(limitEnv) > 0 ? std::atoi(limitEnv) : 800;
+
+    int filesScanned = 0;
+    int t1Total = 0, t1V23Pair = 0, t1V24Pair = 0, t1V23Consec = 0, t1V24Consec = 0, t1V23Straight = 0, t1V24Straight = 0;
+    int feedTotal = 0, feedV23Small = 0, feedV24Small = 0;
+    int bombTotal = 0, bombV23Split = 0, bombV24Split = 0;
+
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".json") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end(), std::greater<std::filesystem::path>());
+
+    for (const auto& path : files) {
+        if (filesScanned >= maxFiles) break;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) continue;
+        const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        cJSON* doc = cJSON_Parse(content.c_str());
+        if (doc == nullptr) continue;
+
+        const cJSON* players = cJSON_GetObjectItemCaseSensitive(doc, "players");
+        bool isV23 = false;
+        if (cJSON_IsArray(players)) {
+            const int pn = cJSON_GetArraySize(players);
+            for (int i = 0; i < pn; ++i) {
+                const cJSON* p = cJSON_GetArrayItem(players, i);
+                const cJSON* ver = cJSON_GetObjectItemCaseSensitive(p, "strategyVersion");
+                if (cJSON_IsString(ver) && std::strcmp(ver->valuestring, "2.3") == 0) {
+                    isV23 = true;
+                    break;
+                }
+            }
+        }
+        if (!isV23) {
+            cJSON_Delete(doc);
+            continue;
+        }
+        filesScanned++;
+
+        const int roundLeader = ParseSeatName(
+            cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, "roundLeader")));
+        const cJSON* turns = cJSON_GetObjectItemCaseSensitive(doc, "turns");
+        if (!cJSON_IsArray(turns)) {
+            cJSON_Delete(doc);
+            continue;
+        }
+
+        ::Cards playedSoFar;
+        Cards_Clear(&playedSoFar);
+        ::OptionalPassObservation passObs[PDK_AI_SEATS];
+        ::PassHistory passHist[PDK_AI_SEATS];
+        std::memset(passObs, 0, sizeof(passObs));
+        std::memset(passHist, 0, sizeof(passHist));
+        ::HandPattern lastPat{};
+        bool hasLastPat = false;
+
+        const int tn = cJSON_GetArraySize(turns);
+        for (int ti = 0; ti < tn; ++ti) {
+            const cJSON* turn = cJSON_GetArrayItem(turns, ti);
+            const int actor = ParseSeatName(
+                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(turn, "actor")));
+            const cJSON* before = cJSON_GetObjectItemCaseSensitive(turn, "before");
+            const cJSON* hands = cJSON_GetObjectItemCaseSensitive(before, "hands");
+            const cJSON* finalAction = cJSON_GetObjectItemCaseSensitive(turn, "finalAction");
+            const char* actionStr = cJSON_GetStringValue(
+                cJSON_GetObjectItemCaseSensitive(finalAction, "action"));
+            const cJSON* finalCardsJson = cJSON_GetObjectItemCaseSensitive(turn, "finalCards");
+            ::Cards finalCards;
+            Cards_Clear(&finalCards);
+            if (actionStr != nullptr && std::strcmp(actionStr, "play") == 0) {
+                ParseCardsArray(finalCardsJson, &finalCards);
+            }
+
+            const int passCount = cJSON_GetObjectItemCaseSensitive(before, "passCount")->valueint;
+            const cJSON* lastCardsJson = cJSON_GetObjectItemCaseSensitive(before, "lastCards");
+            const bool leading = !cJSON_IsArray(lastCardsJson) || cJSON_GetArraySize(lastCardsJson) == 0;
+            const int lastMover = ParseSeatName(
+                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(before, "lastMovePlayer")));
+
+            if (actor >= 1 && actor <= 2 && hands != nullptr) {
+                ::Cards seatHands[3];
+                const char* seatNames[3] = {"player", "ai1", "ai2"};
+                bool ok = true;
+                for (int s = 0; s < 3; ++s) {
+                    if (!ParseCardsArray(cJSON_GetObjectItemCaseSensitive(hands, seatNames[s]), &seatHands[s])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    const bool checkT1 = (ti == 0 && leading && seatHands[actor].count == 16);
+                    const bool checkFeed = (actor == 2 && leading && seatHands[1].count == 1 && seatHands[2].count > 1);
+                    const bool checkBomb = HasFourOfAKind(&seatHands[actor]) && seatHands[actor].count > 4;
+
+                    if (checkT1 || checkFeed || checkBomb) {
+                        ::AiContext ctx;
+                        std::memset(&ctx, 0, sizeof(ctx));
+                        ctx.leading = leading;
+                        if (!leading && hasLastPat) ctx.previous = lastPat;
+                        ctx.currentPlayerIndex = actor;
+                        ctx.lastMovePlayerIndex = lastMover >= 0 ? lastMover : actor;
+                        ctx.trickLeaderIndex = leading ? actor : ctx.lastMovePlayerIndex;
+                        ctx.roundLeaderIndex = roundLeader >= 0 ? roundLeader : 0;
+                        ctx.currentTrickPassCount = passCount;
+                        ctx.ownRemainingCards = seatHands[actor].count;
+                        ctx.minOpponentRemainingCards = 99;
+                        for (int s = 0; s < 3; ++s) {
+                            ctx.remainingCards[s] = seatHands[s].count;
+                            if (s != actor && seatHands[s].count < ctx.minOpponentRemainingCards) {
+                                ctx.minOpponentRemainingCards = seatHands[s].count;
+                            }
+                        }
+                        ctx.nextPlayerRemainingCards = seatHands[(actor + 2) % 3].count;
+                        ctx.playedCards = playedSoFar;
+                        std::memcpy(ctx.passObservations, passObs, sizeof(passObs));
+                        std::memcpy(ctx.passHistory, passHist, sizeof(passHist));
+                        ctx.strongConfig = nullptr;
+
+                        const ::AiMoveChoice v24 = StrongAiStrategy_ChooseMove(&seatHands[actor], &ctx);
+
+                        if (checkT1 && finalCards.count > 0) {
+                            ::MoveValidation v23Val = ValidateLead(&finalCards, 16);
+                            if (v23Val.ok) {
+                                t1Total++;
+                                if (v23Val.pattern.type == PATTERN_PAIR) t1V23Pair++;
+                                if (v23Val.pattern.type == PATTERN_CONSECUTIVE_PAIRS) t1V23Consec++;
+                                if (v23Val.pattern.type == PATTERN_STRAIGHT) t1V23Straight++;
+                                if (!v24.pass) {
+                                    if (v24.pattern.type == PATTERN_PAIR) t1V24Pair++;
+                                    if (v24.pattern.type == PATTERN_CONSECUTIVE_PAIRS) t1V24Consec++;
+                                    if (v24.pattern.type == PATTERN_STRAIGHT) t1V24Straight++;
+                                }
+                            }
+                        }
+                        if (checkFeed && finalCards.count > 0) {
+                            ::MoveValidation v23Val = ValidateLead(&finalCards, seatHands[actor].count);
+                            if (v23Val.ok) {
+                                feedTotal++;
+                                if (v23Val.pattern.type == PATTERN_SINGLE &&
+                                    RankValue(v23Val.pattern.mainRank) <= RankValue(RANK_TEN)) {
+                                    feedV23Small++;
+                                }
+                                if (!v24.pass && v24.pattern.type == PATTERN_SINGLE &&
+                                    RankValue(v24.pattern.mainRank) <= RankValue(RANK_TEN)) {
+                                    feedV24Small++;
+                                }
+                            }
+                        }
+                        if (checkBomb && !v24.pass && finalCards.count > 0) {
+                            bombTotal++;
+                            if (MoveSplitsBomb(&seatHands[actor], &finalCards)) bombV23Split++;
+                            if (MoveSplitsBomb(&seatHands[actor], &v24.cards)) bombV24Split++;
+                        }
+                    }
+                }
+            }
+
+            if (actionStr != nullptr && std::strcmp(actionStr, "play") == 0 && finalCards.count > 0) {
+                ::MoveValidation val = leading
+                    ? ValidateLead(&finalCards, 16)
+                    : ValidateFollow(&finalCards, &lastPat, 16);
+                if (!val.ok) {
+                    val = ValidateLead(&finalCards, finalCards.count);
+                }
+                if (val.ok) {
+                    lastPat = val.pattern;
+                    hasLastPat = true;
+                }
+                Cards_Append(&playedSoFar, &finalCards);
+            } else if (actor >= 0 && actor < 3 && hasLastPat) {
+                passObs[actor].has = true;
+                passObs[actor].value.pattern = lastPat;
+                const int histCap = static_cast<int>(sizeof(passHist[actor].items) / sizeof(passHist[actor].items[0]));
+                if (passHist[actor].count < histCap) {
+                    passHist[actor].items[passHist[actor].count++].pattern = lastPat;
+                }
+            }
+        }
+        cJSON_Delete(doc);
+    }
+
+    auto pct = [](int num, int den) -> double {
+        return den > 0 ? (100.0 * static_cast<double>(num) / static_cast<double>(den)) : 0.0;
+    };
+    std::cout << "TRACE AUDIT (v2.3 files=" << filesScanned << ")\n"
+              << "  Turn-1 leads (n=" << t1Total << "):\n"
+              << "    pair:       v2.3=" << t1V23Pair << " (" << pct(t1V23Pair, t1Total) << "%)"
+              << " -> v2.4=" << t1V24Pair << " (" << pct(t1V24Pair, t1Total) << "%)\n"
+              << "    consecPair: v2.3=" << t1V23Consec << " (" << pct(t1V23Consec, t1Total) << "%)"
+              << " -> v2.4=" << t1V24Consec << " (" << pct(t1V24Consec, t1Total) << "%)\n"
+              << "    straight:   v2.3=" << t1V23Straight << " (" << pct(t1V23Straight, t1Total) << "%)"
+              << " -> v2.4=" << t1V24Straight << " (" << pct(t1V24Straight, t1Total) << "%)\n"
+              << "  AI2 lead vs 1-card AI1 (n=" << feedTotal << "):\n"
+              << "    <=10 single feed: v2.3=" << feedV23Small << " (" << pct(feedV23Small, feedTotal) << "%)"
+              << " -> v2.4=" << feedV24Small << " (" << pct(feedV24Small, feedTotal) << "%)\n"
+              << "  Bomb-holding turns (n=" << bombTotal << "):\n"
+              << "    bomb split: v2.3=" << bombV23Split << " (" << pct(bombV23Split, bombTotal) << "%)"
+              << " -> v2.4=" << bombV24Split << " (" << pct(bombV24Split, bombTotal) << "%)\n";
+    CHECK(filesScanned > 0);
 }
 
 TEST_CASE("disabled strong baseline timing diagnostics over rotated 30 rounds" * doctest::skip(!RunStrongBaselineDiagnostics())) {
@@ -1185,7 +1510,7 @@ TEST_CASE("AI1 can use local async strong controller and records a local decisio
     const game::StrategyMetadata metadata =
         game::ExternalAiController_MetadataFor(&localIface, PLAYER_AI1);
     CHECK(std::string(metadata.strategy) == "strong");
-    CHECK(std::string(metadata.strategyVersion) == "2.3");
+    CHECK(std::string(metadata.strategyVersion) == "2.4");
 
     game::GameState state;
     state.SetExternalAiController(localIface);
@@ -1209,7 +1534,7 @@ TEST_CASE("AI1 can use local async strong controller and records a local decisio
     CHECK(record.actor == PLAYER_AI1);
     CHECK(record.source == game::TURN_SOURCE_LOCAL_AI);
     CHECK(std::string(record.strategy.strategy) == "strong");
-    CHECK(std::string(record.strategy.strategyVersion) == "2.3");
+    CHECK(std::string(record.strategy.strategyVersion) == "2.4");
     CHECK(record.accepted);
     CHECK(std::string(record.finalAction.action) == "play");
     REQUIRE_FALSE(state.LastCards().empty());
